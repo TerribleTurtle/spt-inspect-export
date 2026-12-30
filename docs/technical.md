@@ -73,7 +73,7 @@ Resolve `blender.exe` from `PATH` or set `$env:BLENDER_PATH`:
 ```powershell
 $blender = if ($env:BLENDER_PATH) { $env:BLENDER_PATH } else { "blender.exe" }
 
-# Validate manifest and build extension package -> dist/inspect_export-0.1.0.zip
+# Validate manifest and build extension package directly with Blender CLI
 & $blender --command extension validate blender/inspect_export
 & $blender --command extension build --source-dir blender/inspect_export --output-dir dist
 

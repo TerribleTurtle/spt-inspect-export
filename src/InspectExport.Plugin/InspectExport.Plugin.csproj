@@ -3,6 +3,8 @@
     <RootNamespace>InspectExport.Plugin</RootNamespace>
     <AssemblyName>InspectExport.Plugin</AssemblyName>
     <BepInExPluginGuid>com.terribleturtle.inspectexport</BepInExPluginGuid>
+    <BepInExPluginName>TerribleTurtle-InspectExport</BepInExPluginName>
+    <Product>TerribleTurtle-InspectExport</Product>
     <Version>0.1.0</Version>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>

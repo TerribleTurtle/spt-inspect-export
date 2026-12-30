@@ -76,8 +76,8 @@ jobs:
 
           [xml]$project = Get-Content -LiteralPath "./src/InspectExport.Plugin/InspectExport.Plugin.csproj" -Raw -Encoding UTF8
           $version = $project.SelectSingleNode("/Project/PropertyGroup/Version").InnerText.Trim()
-          $zipMod = "InspectExport-$version-spt5.0.zip"
-          $zipBlender = "inspect_export-$version.zip"
+          $zipMod = "InspectExport-$version-spt5.0-mod.zip"
+          $zipBlender = "InspectExport-$version-blender-extension.zip"
 
           $hashMod1 = (Get-FileHash -LiteralPath "dist/$zipMod" -Algorithm SHA256).Hash
           $hashBlender1 = (Get-FileHash -LiteralPath "dist/$zipBlender" -Algorithm SHA256).Hash
@@ -190,8 +190,8 @@ jobs:
               $releaseTag = "v$version"
           }
 
-          $expectedZipMod = "InspectExport-$version-spt5.0.zip"
-          $expectedZipBlender = "inspect_export-$version.zip"
+          $expectedZipMod = "InspectExport-$version-spt5.0-mod.zip"
+          $expectedZipBlender = "InspectExport-$version-blender-extension.zip"
           if ($env:ZIP_MOD -cne $expectedZipMod) {
               throw "Artifact zip name '$($env:ZIP_MOD)' does not match expected '$expectedZipMod'."
           }

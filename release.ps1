@@ -111,8 +111,8 @@ if (-not [string]::IsNullOrWhiteSpace($TagName)) {
     }
 }
 
-$modZipName = "InspectExport-$version-spt5.0.zip"
-$blenderZipName = "inspect_export-$version.zip"
+$modZipName = "InspectExport-$version-spt5.0-mod.zip"
+$blenderZipName = "InspectExport-$version-blender-extension.zip"
 
 function New-DeterministicZip {
     param(
@@ -285,11 +285,16 @@ $releaseTag = if ([string]::IsNullOrWhiteSpace($TagName)) { "v$version" } else {
 $releaseTitle = "Inspect Export v$version (SPT 5.0 + Blender 4.2+/5.3+)"
 
 $notesBody = @"
-$changelogSection
+### Which File Do I Download?
 
-### Downloads
-- ``$modZipName``: SPT 5.0 client-side BepInEx mod. Extract into your SPT 5.0 root folder so the plugin files land in ``BepInEx\plugins\InspectExport\``.
-- ``$blenderZipName``: Companion Blender 4.2+ / 5.3+ Extension. Install in Blender via Edit -> Preferences -> Get Extensions -> Install from Disk...
+| File | What It Is | Where It Goes |
+| :--- | :--- | :--- |
+| ``$modZipName`` | SPT 5.0 Client Mod (MIT) | Extract into your SPT 5.0 root folder (``BepInEx\plugins\InspectExport\``). |
+| ``$blenderZipName`` | Companion Blender 4.2+ / 5.3+ Plugin/Extension (GPL-3.0-or-later) | Install in Blender via Edit -> Preferences -> Get Extensions -> Install from Disk... (do **not** extract into SPT). |
+
+---
+
+$changelogSection
 
 ### Good to Know
 - Exporting heavily modded weapons can pause the game for roughly 5 to 10 seconds while textures are captured and compressed. Wait for the confirmation notification instead of closing the game.

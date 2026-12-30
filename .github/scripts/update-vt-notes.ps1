@@ -43,10 +43,17 @@ foreach ($zip in $zipFiles) {
     if (-not $analysisByFile.ContainsKey($zip.Name)) {
         throw "VirusTotal analysis output is missing expected zip asset '$($zip.Name)'."
     }
+    $roleLabel = if ($zip.Name -match 'blender') {
+        "Blender Extension"
+    } elseif ($zip.Name -match 'spt') {
+        "SPT 5.0 Mod"
+    } else {
+        "Release Archive"
+    }
     $sha256 = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $canonicalUrl = "https://www.virustotal.com/gui/file/$sha256"
     $analysisUrl = $analysisByFile[$zip.Name]
-    $rows += "  * ``$($zip.Name)``: [VirusTotal File Report]($canonicalUrl) | [Scan Analysis]($analysisUrl) (``sha256:$sha256``)"
+    $rows += "  * $roleLabel (``$($zip.Name)``): [VirusTotal File Report]($canonicalUrl) | [Scan Analysis]($analysisUrl) (``sha256:$sha256``)"
 }
 
 $currentBody = & gh @("release", "view", $ReleaseTag, "--repo", $Repository, "--json", "body", "--jq", ".body")
