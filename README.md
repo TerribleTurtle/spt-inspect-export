@@ -1,89 +1,136 @@
 # Inspect Export
 
-Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for exporting and inspecting 3D items as self-contained `.glb` files.
+A local 3D preview exporter for SPT 5.0 paired with a companion Blender (4.2+ / 5.3+) studio extension.
 
-## SPT 5.0 Exporter Features
+Export any weapon or item directly from your in-game preview into a self-contained `.glb` file, then open it in Blender with every attachment, internal part, material, and mounting socket neatly organized for studio renders, exploded views, reference study, and personal kitbashing.
 
-- **Target environment:** SPT 5.0 (`net10.0`, `BepInEx.Unity.IL2CPP`, EFT `1.3.5.1`, Unity `6000.5.7f1`) and Blender `4.2+` / `5.3+`.
-- **In-game export buttons:**
-  - **Inspect window:** `EXPORT` button in the caption bar (positioned dynamically to the left of sibling buttons, including `UIFixes` resize/snap buttons, with zero overlap).
-  - **Edit Preset & Weapon Modding screens:** `EXPORT GLB` button beside `BACK`.
-- **Geometry & hierarchy:** Hybrid live preview + pure C# Unity `6000.5.7f1` `.bundle` mesh reader (supports vanilla and custom SPT mods), forces LOD0, skips `ShadowsOnly` and non-physical flashlight/laser VFX helper renderers, bakes `SkinnedMeshRenderer` gear to posed meshes, collapses Tarkov boilerplate wrappers, parents attachment sub-parts under each mod's primary mesh (keeping base weapon internals separate for exploded views), centers the root AABB at `(0, 0, 0)`, converts Unity coordinates/UVs to glTF right-handed (`mirror-X`, `v' = 1 - v`), and preserves both occupied and empty `mod_*` attachment sockets with exact pairwise relative transforms.
-- **Textures & materials:** Captures GPU textures via format-aware `RenderTexture` blits, unpacks DXT5nm/BC5/BC7-swizzled normal maps, maps EFT specular/gloss/tint shaders into Blender Principled BSDF (`KHR_materials_specular`, Blinn-Phong-to-GGX roughness, clean glass/optic `KHR_materials_transmission` + `KHR_materials_ior`), and embeds lossless RGB24/RGBA8 PNGs directly inside each `.glb`.
-- **Metadata contract:** Stores item, slot (`slotId`, `slotPath`, `occupied`), and EFT shader metadata in root/node/material `extras.inspectExport` (`schemaVersion: 1`) using Blender-safe homogeneous arrays.
+<!-- IMAGE PLACEHOLDER: Hero Studio Render
+     Suggested shot: A 16:9 Blender Cycles studio render of a fully built rifle (or split view showing in-game inspect next to the Blender render).
+     Save to: docs/images/hero-studio-render.png
+     Uncomment the line below when ready:
+![Inspect Export studio render in Blender](docs/images/hero-studio-render.png)
+-->
 
-## Companion Blender Extension (`4.2+` / `5.3+`)
+---
 
-- **Item & Quick Importer:** Scans `Downloads\InspectExport` in the `3D View -> N-panel -> Inspect Export` sidebar (and **File -> Import -> Inspect Export (.glb)**), supports one-click **Import Latest** / **Import Selected** / **Browse...**, auto-creates per-item Collections, styles `EMPTY` `mod_*` sockets cleanly (`PLAIN_AXES`, `0.015m`, hidden by default) without hiding `MESH` sockets, and keeps your weapon active with **Select Weapon**, **Center View**, a multi-item dropdown, and a **Solid / Mat / Render / Camera** quick bar.
-- **Exploded View & Part Visibility:** Per-item non-destructive **Explode** slider (`0.0..1.0`) persisting rest snapshots across `.blend` reloads (accurate under rotated `mod_*` parents) plus deterministic toggles for **Internals** (bolt, carrier, trigger pack), **Attachments**, **Glass**, and **Reticles**.
-- **Studio Lookdev & Reversible Materials:** Idempotent `InspectExport_Studio` 3-point softbox lighting, camera-aligned non-selectable cyclorama backdrop, analytical **Frame Camera**, one-click **4K Cycles** (auto-GPU, 128 adaptive denoised samples, sharp filter, AgX) / **1080p EEVEE** presets + **Render Image (F12)**, and **Whole Weapon / Selected Part** sliders for **Roughness**, **Detail Sharpness** (Normal Map strength), **Glass Clarity**, and **Glass Opacity** (automatically isolating shared materials per object in Selected Part mode) with per-slider and full **Reset All Materials**.
-- **Socket Browser & Kitbash Snapping:** Collapsible panel listing all `mod_*` sockets with live hierarchy-derived occupancy and slot paths, **Show/Hide Sockets**, safe **Detach** (prefab wrapper walk, explode auto-reset, `MESH`-socket protection + optional clone), and **Snap to Socket** (cycle guard, Collection sync, optional occupant swap).
+## Highlights
 
-## Install & Usage
+### In-Game SPT 5.0 Client Mod
+- Native export buttons: adds an `EXPORT` button to the Inspect window caption bar (automatically spaced alongside other UI mods such as `UIFixes`) and an `EXPORT GLB` button next to `BACK` in Edit Preset and Weapon Modding.
+- Clean, modular parts: groups attachment sub-parts under each primary part, keeps base weapon internals separate for exploded views, and preserves both occupied and empty `mod_*` mounting sockets with exact alignment.
+- Ready-to-render materials: embeds lossless PNG textures directly inside each `.glb`, decodes normal maps and surface roughness for Blender Principled BSDF, and sets up transparent optic glass.
+- Vanilla and custom mod support: works with standard SPT 5.0 items as well as custom modded weapons and attachments.
 
-### SPT 5.0 Mod
-1. Download or build `InspectExport-<Version>-spt5.0.zip` and extract it into your SPT 5.0 root folder (so the DLLs land in `BepInEx\plugins\InspectExport\`).
-2. Launch SPT 5.0 and open any **Inspect**, **Edit Preset**, or **Weapon Modding** window.
-3. Click **EXPORT** / **EXPORT GLB** once the 3D preview finishes loading.
+<!-- IMAGE PLACEHOLDER: In-Game Export Buttons
+     Suggested shot: Screenshot of the Inspect window showing the EXPORT button (or Weapon Modding showing EXPORT GLB).
+     Save to: docs/images/ingame-export-buttons.png
+     Uncomment the line below when ready:
+![In-game EXPORT button in the SPT 5.0 Inspect window](docs/images/ingame-export-buttons.png)
+-->
 
-> **Good to know before exporting:**
-> - **Brief freeze on large items:** Exporting heavily modded weapons can freeze the game for roughly 5–10 seconds while textures are captured and PNG-compressed — this is normal, so wait for the export confirmation toast instead of closing the game.
-> - **Export quality follows your Graphics settings:** Textures are captured at your active EFT **Texture Quality** setting. Set **Texture Quality** to **High** in game settings for full-resolution exports (Medium/Low export lower mipmap resolutions).
+### Companion Blender Extension (4.2+ / 5.3+)
+- One-click import: scans your export folder from the 3D View (`N`) -> Inspect Export sidebar (or File -> Import -> Inspect Export (.glb)) and organizes each item into its own Collection.
+- Exploded views and part toggles: non-destructive Explode slider plus quick visibility toggles for Internals, Attachments, Glass, and Reticles.
+- Instant studio lighting and render presets: sets up a 3-point softbox rig with a camera-aligned cyclorama backdrop, automatic camera framing, and one-click 4K Cycles or 1080p EEVEE presets.
+- Reversible material controls: adjust Roughness, Sharpness, Glass Clarity, and Glass Opacity across the whole weapon or an individual selected part, with instant per-slider or full resets.
+- Socket browser and kitbash snapping: inspect every `mod_*` socket, safely detach parts, and snap compatible attachments onto open or occupied sockets.
 
-### Companion Blender Extension (`4.2+` / `5.3+`)
-1. Download or build `dist/inspect_export-0.1.0.zip`.
-2. In Blender, open **Edit -> Preferences -> Get Extensions -> Install from Disk...** and select `inspect_export-0.1.0.zip`.
-3. Open the 3D Viewport sidebar (`N`), switch to the **Inspect Export** tab, and click **Import Latest** (or use **File -> Import -> Inspect Export (.glb)**).
+<!-- IMAGE PLACEHOLDER: Blender Studio & Exploded View
+     Suggested shot: Blender 3D Viewport showing the Inspect Export sidebar alongside an exploded weapon or studio lookdev scene.
+     Save to: docs/images/blender-studio-overview.png
+     Uncomment the line below when ready:
+![Inspect Export sidebar and studio lighting in Blender](docs/images/blender-studio-overview.png)
+-->
 
-### Configuration (`F12` Configuration Manager)
+---
+
+## Installation
+
+### 1. SPT 5.0 Client Mod
+1. Download `InspectExport-0.1.0-spt5.0.zip` from the Releases page.
+2. Extract the archive into your SPT 5.0 root folder so the plugin files land in:
+   ```text
+   BepInEx\plugins\InspectExport\
+   ```
+3. Launch SPT 5.0, open any Inspect, Edit Preset, or Weapon Modding screen, wait for the 3D preview to finish loading, and click `EXPORT` or `EXPORT GLB`.
+
+> Good to know before exporting:
+> - Brief pause on complex builds: heavily modded weapons can freeze the game for roughly 5 to 10 seconds while textures are captured and compressed. This is normal; wait for the confirmation notification instead of closing the game.
+> - Texture resolution follows your graphics settings: exported textures match your active in-game Texture Quality setting. Set Texture Quality to High for full-resolution exports (Medium and Low export smaller mip levels).
+
+### 2. Companion Blender Extension (4.2+ / 5.3+)
+1. Download `inspect_export-0.1.0.zip` from the Releases page.
+2. In Blender, open Edit -> Preferences -> Get Extensions -> Install from Disk... and choose `inspect_export-0.1.0.zip`.
+3. In the 3D Viewport, press `N` to open the sidebar, switch to the Inspect Export tab, and click Import Latest.
+
+*(Optional: any exported `.glb` also opens directly in standard glTF 2.0 viewers or via File -> Import -> Inspect Export (.glb).)*
+
+---
+
+## Configuration
+
+### In-Game Settings (`F12` Configuration Manager)
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `General / Export Directory` | `Downloads\InspectExport` | Output folder for exported `.glb` files. |
-| `Export / Include Empty Sockets` | `true` | Keep unoccupied `mod_*` sockets as empty glTF nodes for Blender snapping. |
-| `Export / Overwrite Existing` | `false` | Overwrite `<ItemName>.glb` instead of appending a timestamp. |
+| `Export / Include Empty Sockets` | `true` | Preserve unoccupied `mod_*` sockets as empty nodes for Blender snapping. |
+| `Export / Overwrite Existing` | `false` | Overwrite `<ItemName>.glb` instead of appending a timestamp to each export. |
 
-## Development
+### Blender Extension Preferences
 
-- Strictly client-side (no server mod required).
-- Local SPT assembly paths are resolved via the `SPT_PATH` environment variable or an untracked `src/InspectExport.Plugin/InspectExport.Plugin.csproj.user` file defining `<SPTPath>`. Game DLLs and hardcoded local paths are never committed.
+Open Edit -> Preferences -> Add-ons -> Inspect Export (or click the gear icon in the sidebar header):
+
+| Preference | Default | Description |
+| :--- | :--- | :--- |
+| `Export Directory` | `Downloads\InspectExport` | Folder scanned for `.glb` exports. |
+| `Create Per-Item Collection` | `true` | Place each imported item in its own Collection in the Outliner. |
+| `Show Sockets on Import` | `false` | Keep empty `mod_*` socket axes visible immediately after import. |
+
+---
+
+## Documentation
+
+- [Blender Studio & Kitbash Guide](docs/blender-guide.md): walkthrough of every sidebar panel, studio rendering, exploded views, material tweaks, and socket snapping.
+- [Technical Reference & Building from Source](docs/technical.md): export pipeline details, glTF metadata contract, build and packaging commands, and automated test suites.
+- [Changelog](CHANGELOG.md): release history.
+
+---
+
+## Safety, Privacy & Intended Use
+
+- 100% local, offline, and read-only: Inspect Export runs strictly on your own computer against your local SPT 5.0 installation. It makes zero network calls, collects no telemetry, requires no server mod, and never modifies game files or player profiles.
+- Zero game assets included: this repository and its release archives contain only original open-source code and third-party open-source libraries.
+- Personal and creative use: built for personal 3D inspection, studio renders, thumbnails, reference study, and SPT modding workflows using your own locally installed files. Do not redistribute exported game models or textures.
+- Independent community project: not affiliated with or endorsed by Battlestate Games, the SPT team, BepInEx, or the Blender Foundation.
+
+---
+
+## Building from Source
+
+Core unit tests run on any machine with the .NET 10 SDK (no local SPT install required). Building the client plugin requires setting `SPT_PATH` to your local SPT 5.0 root folder (or using an untracked `InspectExport.Plugin.csproj.user` file).
 
 ```powershell
-# Run core unit tests (no local SPT install required)
+# Core unit tests
 dotnet test tests/InspectExport.Tests/InspectExport.Tests.csproj
 
-# Build Release plugin (or run `dotnet test InspectExport.sln` once SPT_PATH is configured)
+# Release plugin build and archive (dist/InspectExport-0.1.0-spt5.0.zip)
 $env:SPT_PATH = "<path-to-spt-5.0-root>"
-dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release --no-incremental
-
-# Deploy directly to your local SPT 5.0 install
-dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:DeployToSpt
-
-# Package release zip to dist/InspectExport-<Version>-spt5.0.zip
 dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:PackRelease
+
+# Validate and package Blender extension (dist/inspect_export-0.1.0.zip)
+blender --command extension validate blender/inspect_export
+blender --command extension build --source-dir blender/inspect_export --output-dir dist
 ```
 
-Blender extension validation, packaging, and headless verification (resolve `blender.exe` via `PATH` or `$env:BLENDER_PATH`):
+See [docs/technical.md](docs/technical.md) for deployment targets, headless Blender verification, and export format details.
 
-```powershell
-$blender = if ($env:BLENDER_PATH) { $env:BLENDER_PATH } else { "blender.exe" }
-
-# Validate and package Blender 4.2+/5.3+ Extension to dist/inspect_export-0.1.0.zip
-& $blender --command extension validate blender/inspect_export
-& $blender --command extension build --source-dir blender/inspect_export --output-dir dist
-
-# Run full headless Blender addon test suite (bootstraps real C# .glb fixtures)
-& $blender --background --factory-startup --python tests/test_blender_addon.py
-
-# Verify or benchmark an individual exported .glb
-& $blender --background --factory-startup --python tests/verify_glb_blender.py -- "<path-to-file.glb>" --allow-tiled-uvs
-& $blender --background --factory-startup --python tests/benchmark_glb_blender.py -- "<path-to-file.glb>"
-```
+---
 
 ## License
 
-Licensed under the GNU General Public License v3.0 or later — see [LICENSE](LICENSE).
+Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
 
-## How this is built
+## How This Is Built
 
 AI writes the code; I handle the design, testing, and maintenance.
