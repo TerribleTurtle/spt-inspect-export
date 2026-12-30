@@ -1,0 +1,381 @@
+using System.Numerics;
+using System.Text.Json.Nodes;
+using InspectExport.Core;
+using SharpGLTF.Schema2;
+using Xunit;
+
+namespace InspectExport.Tests;
+
+public sealed class GltfExportBuilderTests
+{
+    private const float Tolerance = 1e-4f;
+
+    [Fact]
+    public void BuildGlb_NormalizesRootPreservesEmptySocketsWiresPbrAndValidatesExtrasContract()
+    {
+        ExportSceneDescriptor scene = CreateSyntheticWeaponScene();
+
+        byte[] glbBytes = GltfExportBuilder.BuildGlb(scene);
+        Assert.True(glbBytes.Length > 0);
+
+        // Optionally emit fixture for headless Blender verification when requested by test harness
+        string? outputPath = Environment.GetEnvironmentVariable("INSPECT_EXPORT_WRITE_TEST_GLB");
+        if (!string.IsNullOrWhiteSpace(outputPath))
+        {
+            string? dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            File.WriteAllBytes(outputPath, glbBytes);
+        }
+
+        using var ms = new MemoryStream(glbBytes);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        // Never write asset.extras (Blender drops it)
+        Assert.Null(model.Asset.Extras);
+
+        // Scene extras carry root inspectExport metadata
+        Scene gltfScene = Assert.Single(model.LogicalScenes);
+        AssertInspectExportExtras(gltfScene.Extras, expectedSlotId: "", expectedOccupied: true);
+
+        // Root node normalized to identity transform despite non-identity Unity input transform
+        Node rootNode = Assert.Single(gltfScene.VisualChildren);
+        Assert.Equal("weapon_ak74n_root", rootNode.Name);
+        Assert.Equal(Vector3.Zero, rootNode.LocalTransform.Translation);
+        Assert.Equal(Quaternion.Identity, rootNode.LocalTransform.Rotation);
+        Assert.Equal(Vector3.One, rootNode.LocalTransform.Scale);
+        AssertInspectExportExtras(rootNode.Extras, expectedSlotId: "", expectedOccupied: true);
+
+        // Verify occupied mod_barrel, grandchild mod_muzzle, and empty mod_scope socket are all preserved
+        Node barrelNode = Assert.Single(rootNode.VisualChildren, n => n.Name == "mod_barrel");
+        Node scopeSocket = Assert.Single(rootNode.VisualChildren, n => n.Name == "mod_scope");
+        Node muzzleNode = Assert.Single(barrelNode.VisualChildren, n => n.Name == "mod_muzzle");
+
+        Assert.NotNull(barrelNode.Mesh);
+        Assert.Null(scopeSocket.Mesh);
+        Assert.NotNull(muzzleNode.Mesh);
+
+        // Verify exact S*M*S transform on mod_scope empty socket
+        LocalTransform expectedScopeGltf = CoordTransform.MirrorTransform(SyntheticScopeUnityTransform);
+        AssertVectorsClose(expectedScopeGltf.Translation, scopeSocket.LocalTransform.Translation, Tolerance);
+        AssertQuaternionsClose(expectedScopeGltf.Rotation, scopeSocket.LocalTransform.Rotation, Tolerance);
+        AssertVectorsClose(expectedScopeGltf.Scale, scopeSocket.LocalTransform.Scale, Tolerance);
+
+        // Verify extras on occupied and empty sockets
+        AssertInspectExportExtras(barrelNode.Extras, expectedSlotId: "mod_barrel", expectedOccupied: true);
+        AssertInspectExportExtras(scopeSocket.Extras, expectedSlotId: "mod_scope", expectedOccupied: false);
+        AssertInspectExportExtras(muzzleNode.Extras, expectedSlotId: "mod_muzzle", expectedOccupied: true);
+
+        // Verify materials: opaque weapon material (default AlphaMode.OPAQUE) + blend optic glass
+        Material weaponMat = Assert.Single(model.LogicalMaterials, m => m.Name == "ak74n_receiver_mat");
+        Assert.Equal(AlphaMode.OPAQUE, weaponMat.Alpha);
+        Assert.NotNull(weaponMat.FindChannel("BaseColor")?.Texture);
+        Assert.NotNull(weaponMat.FindChannel("MetallicRoughness")?.Texture);
+        Assert.NotNull(weaponMat.FindChannel("Normal")?.Texture);
+        Assert.NotNull(weaponMat.Extras);
+        JsonObject matExtra = Assert.IsType<JsonObject>(weaponMat.Extras["inspectExport"]);
+        Assert.Equal("p0/Reflective/Bumped Specular SMap", matExtra["shaderName"]!.GetValue<string>());
+
+        Material glassMat = Assert.Single(model.LogicalMaterials, m => m.Name == "optic_glass_mat");
+        Assert.Equal(AlphaMode.BLEND, glassMat.Alpha);
+
+        // Verify UV flip, mirror-X positions, and flipped winding on root receiver mesh
+        Assert.NotNull(rootNode.Mesh);
+        MeshPrimitive prim = Assert.Single(rootNode.Mesh.Primitives);
+        IList<Vector3> positions = prim.GetVertexAccessor("POSITION").AsVector3Array();
+        IList<Vector3> normals = prim.GetVertexAccessor("NORMAL").AsVector3Array();
+        IList<Vector2> uvs = prim.GetVertexAccessor("TEXCOORD_0").AsVector2Array();
+        IList<uint> indices = prim.GetIndexAccessor().AsIndicesArray();
+
+        Assert.Equal(4, positions.Count);
+        Assert.Equal(6, indices.Count);
+        // Unity receiver quad has X in [0, +0.25]; mirrored glTF positions must have X in [-0.25, 0]
+        Assert.Contains(positions, p => MathF.Abs(p.X - (-0.25f)) < Tolerance);
+        Assert.All(positions, p => Assert.InRange(p.X, -0.25f - Tolerance, Tolerance));
+        // Unity UV V in {0.2, 0.85} must be flipped to {0.8, 0.15} in glTF
+        Assert.Contains(uvs, uv => MathF.Abs(uv.X - 0.1f) < Tolerance && MathF.Abs(uv.Y - 0.8f) < Tolerance);
+        Assert.Contains(uvs, uv => MathF.Abs(uv.X - 0.9f) < Tolerance && MathF.Abs(uv.Y - 0.15f) < Tolerance);
+        // Verify flipped winding produces outward-facing cross products aligned with mirrored normals
+        for (int t = 0; t < indices.Count; t += 3)
+        {
+            Vector3 p0 = positions[(int)indices[t]];
+            Vector3 p1 = positions[(int)indices[t + 1]];
+            Vector3 p2 = positions[(int)indices[t + 2]];
+            Vector3 faceNormal = Vector3.Cross(p1 - p0, p2 - p0);
+            Assert.True(Vector3.Dot(faceNormal, normals[(int)indices[t]]) > 0f);
+        }
+    }
+
+    [Fact]
+    public void ValidateHomogeneousJson_RejectsMixedTypeArrays()
+    {
+        var mixed = new JsonObject
+        {
+            ["inspectExport"] = new JsonObject
+            {
+                ["badArray"] = new JsonArray(1, "two"),
+            },
+        };
+
+        Assert.Throws<InvalidOperationException>(() => GltfExportBuilder.ValidateBlenderSafeExtras(mixed));
+    }
+
+    [Fact]
+    public void ValidateHomogeneousJson_RejectsNullValuesAndNestedContainersInArrays()
+    {
+        var withNull = new JsonObject { ["bad"] = null };
+        Assert.Throws<InvalidOperationException>(() => GltfExportBuilder.ValidateBlenderSafeExtras(withNull));
+
+        var nestedArr = new JsonObject { ["bad"] = new JsonArray(new JsonObject { ["k"] = 1 }) };
+        Assert.Throws<InvalidOperationException>(() => GltfExportBuilder.ValidateBlenderSafeExtras(nestedArr));
+    }
+
+    [Fact]
+    public void BuildGlb_HandlesNullNormalsUv1AndVertexColors_AndRejectsMismatchedMaterialFloatArrays()
+    {
+        var geo = new DecodedMeshData(
+            Positions: [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+            Normals: null,
+            Uv0: [new(0, 0), new(1, 0), new(0, 1)],
+            Uv1: [new(0.2f, 0.3f), new(0.8f, 0.3f), new(0.2f, 0.9f)],
+            Colors: [new(1, 0, 0, 1), new(0, 1, 0, 1), new(0, 0, 1, 1)],
+            SubMeshes: [new(0, [0, 1, 2])]);
+
+        var extras = new InspectExportNodeExtras("tpl", "itm", "", "", true, "MeshRenderer");
+        var scene = new ExportSceneDescriptor(
+            "color_uv2_scene",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("mesh", geo), extras),
+            [new ExportMaterialDescriptor("mat")],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+        MeshPrimitive prim = Assert.Single(model.LogicalMeshes[0].Primitives);
+        Assert.NotNull(prim.GetVertexAccessor("NORMAL"));
+        Assert.NotNull(prim.GetVertexAccessor("TEXCOORD_0"));
+        Assert.NotNull(prim.GetVertexAccessor("TEXCOORD_1"));
+        Assert.NotNull(prim.GetVertexAccessor("COLOR_0"));
+
+        var badMatScene = scene with
+        {
+            Materials =
+            [
+                new ExportMaterialDescriptor(
+                    "bad_mat",
+                    Extras: new InspectExportMaterialExtras("Shader", 2000, [], ["_A", "_B"], [1.0])),
+            ],
+        };
+        Assert.Throws<ArgumentException>(() => GltfExportBuilder.BuildGlb(badMatScene));
+    }
+
+    private static readonly LocalTransform SyntheticScopeUnityTransform = new(
+        new Vector3(0.02f, 0.14f, 0.25f),
+        Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.35f, -0.2f, 0.1f)),
+        new Vector3(1f, 1f, 1f));
+
+    private static readonly LocalTransform SyntheticBarrelUnityTransform = new(
+        new Vector3(-0.01f, 0.05f, 0.42f),
+        Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(-0.15f, 0.25f, -0.05f)),
+        new Vector3(1f, 1f, 1f));
+
+    private static readonly LocalTransform SyntheticMuzzleUnityTransform = new(
+        new Vector3(0.0f, 0.01f, 0.31f),
+        Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.0f, 0.0f, 0.45f)),
+        new Vector3(1.1f, 0.9f, 1.0f));
+
+    public static ExportSceneDescriptor CreateSyntheticWeaponScene()
+    {
+        // 4x4 synthetic EFT textures (Unity bottom-up)
+        var albedoRaw = new byte[4 * 4 * 4];
+        var dxt5nmRaw = new byte[4 * 4 * 4];
+        var specRaw = new byte[4 * 4 * 4];
+        for (int i = 0; i < 16; i++)
+        {
+            int o = i * 4;
+            albedoRaw[o + 0] = 65;
+            albedoRaw[o + 1] = 70;
+            albedoRaw[o + 2] = 78;
+            albedoRaw[o + 3] = 180; // EFT gloss stored in _MainTex.a
+
+            // DXT5nm slightly tilted normal (A=160, G=128)
+            dxt5nmRaw[o + 0] = 255;
+            dxt5nmRaw[o + 1] = 128;
+            dxt5nmRaw[o + 2] = 0;
+            dxt5nmRaw[o + 3] = 160;
+
+            // Specular map
+            specRaw[o + 0] = 210;
+            specRaw[o + 1] = 210;
+            specRaw[o + 2] = 210;
+            specRaw[o + 3] = 255;
+        }
+
+        var albedoImg = new RgbaImage(4, 4, albedoRaw);
+        var normalImg = new RgbaImage(4, 4, dxt5nmRaw);
+        var specImg = new RgbaImage(4, 4, specRaw);
+
+        byte[] baseColorPng = TextureChannelPacker.EncodePngRgba8(
+            TextureChannelPacker.StripAlphaToOpaque(albedoImg, flipVertical: true), 4, 4);
+        byte[] mrPng = TextureChannelPacker.EncodePngRgba8(
+            TextureChannelPacker.PackFromEftSpecular(
+                albedoImg, specImg, null, glossiness: 1f, specularIntensity: 1f, Vector3.One, flipVertical: true), 4, 4);
+        byte[] normalPng = TextureChannelPacker.EncodePngRgba8(
+            TextureChannelPacker.UnpackNormalMap(normalImg, NormalMapEncoding.Dxt5nm, flipVertical: true), 4, 4);
+
+        var weaponMaterial = new ExportMaterialDescriptor(
+            Name: "ak74n_receiver_mat",
+            AlphaMode: MaterialAlphaMode.Opaque,
+            BaseColorPng: baseColorPng,
+            MetallicRoughnessPng: mrPng,
+            NormalPng: normalPng,
+            Extras: new InspectExportMaterialExtras(
+                ShaderName: "p0/Reflective/Bumped Specular SMap",
+                RenderQueue: 2000,
+                TexturePropertyNames: ["_MainTex", "_BumpMap", "_SpecMap"],
+                FloatPropertyNames: ["_Glossiness", "_SpecVals"],
+                FloatPropertyValues: [0.85, 1.0]));
+
+        var glassMaterial = new ExportMaterialDescriptor(
+            Name: "optic_glass_mat",
+            AlphaMode: MaterialAlphaMode.Blend,
+            BaseColorFactor: new Vector4(0.75f, 0.9f, 1.0f, 0.35f),
+            MetallicFactor: 0.0f,
+            RoughnessFactor: 0.08f,
+            Extras: new InspectExportMaterialExtras(
+                ShaderName: "EFT/OpticGlass",
+                RenderQueue: 3000,
+                TexturePropertyNames: [],
+                FloatPropertyNames: ["_Opacity"],
+                FloatPropertyValues: [0.35]));
+
+        DecodedMeshData receiverMesh = CreateUnitQuadMesh(materialIndex: 0, size: 0.25f);
+        DecodedMeshData barrelMesh = CreateUnitQuadMesh(materialIndex: 0, size: 0.12f);
+        DecodedMeshData muzzleMesh = CreateUnitQuadMesh(materialIndex: 1, size: 0.06f);
+
+        var muzzleNode = new ExportNodeDescriptor(
+            Name: "mod_muzzle",
+            UnityLocalTransform: SyntheticMuzzleUnityTransform,
+            Mesh: new ExportMeshDescriptor("muzzle_brake_mesh", muzzleMesh),
+            Extras: new InspectExportNodeExtras(
+                TemplateId: "5649aa744bdc2ded0b8b457e",
+                ItemId: "item_muzzle_001",
+                SlotId: "mod_muzzle",
+                SlotPath: "mod_barrel/mod_muzzle",
+                Occupied: true,
+                SourceRenderer: "MeshRenderer",
+                ChildSlots: []));
+
+        var barrelNode = new ExportNodeDescriptor(
+            Name: "mod_barrel",
+            UnityLocalTransform: SyntheticBarrelUnityTransform,
+            Mesh: new ExportMeshDescriptor("ak74_barrel_mesh", barrelMesh),
+            Extras: new InspectExportNodeExtras(
+                TemplateId: "5649ad3f4bdc2df8348b4585",
+                ItemId: "item_barrel_001",
+                SlotId: "mod_barrel",
+                SlotPath: "mod_barrel",
+                Occupied: true,
+                SourceRenderer: "MeshRenderer",
+                ChildSlots: ["mod_muzzle"]),
+            Children: [muzzleNode]);
+
+        var scopeSocket = new ExportNodeDescriptor(
+            Name: "mod_scope",
+            UnityLocalTransform: SyntheticScopeUnityTransform,
+            Mesh: null,
+            Extras: new InspectExportNodeExtras(
+                TemplateId: "",
+                ItemId: "",
+                SlotId: "mod_scope",
+                SlotPath: "mod_scope",
+                Occupied: false,
+                SourceRenderer: "None",
+                ChildSlots: []));
+
+        var rootExtras = new InspectExportNodeExtras(
+            TemplateId: "5644bd2b4bdc2d3b4c8b4572",
+            ItemId: "item_ak74n_root",
+            SlotId: "",
+            SlotPath: "",
+            Occupied: true,
+            SourceRenderer: "MeshRenderer",
+            ChildSlots: ["mod_barrel", "mod_scope"]);
+
+        // Deliberately non-identity Unity root transform — GltfExportBuilder must normalize to identity
+        var rootNode = new ExportNodeDescriptor(
+            Name: "weapon_ak74n_root",
+            UnityLocalTransform: new LocalTransform(
+                new Vector3(12.3f, -4.5f, 8.9f),
+                Quaternion.CreateFromYawPitchRoll(1.2f, -0.7f, 0.4f),
+                new Vector3(2f, 2f, 2f)),
+            Mesh: new ExportMeshDescriptor("ak74n_receiver_mesh", receiverMesh),
+            Extras: rootExtras,
+            Children: [barrelNode, scopeSocket]);
+
+        return new ExportSceneDescriptor(
+            SceneName: "weapon_ak74n",
+            RootNode: rootNode,
+            Materials: [weaponMaterial, glassMaterial],
+            RootExtras: rootExtras);
+    }
+
+    private static DecodedMeshData CreateUnitQuadMesh(int materialIndex, float size)
+    {
+        return new DecodedMeshData(
+            Positions:
+            [
+                new(0f, 0f, 0f),
+                new(size, 0f, 0f),
+                new(size, size, 0f),
+                new(0f, size, 0f),
+            ],
+            Normals:
+            [
+                new(0f, 0f, 1f),
+                new(0f, 0f, 1f),
+                new(0f, 0f, 1f),
+                new(0f, 0f, 1f),
+            ],
+            Uv0:
+            [
+                new(0.1f, 0.2f),
+                new(0.9f, 0.2f),
+                new(0.9f, 0.85f),
+                new(0.1f, 0.85f),
+            ],
+            Uv1: null,
+            Colors: null,
+            SubMeshes: [new(materialIndex, [0, 1, 2, 0, 2, 3])]);
+    }
+
+    private static void AssertInspectExportExtras(JsonNode? extras, string expectedSlotId, bool expectedOccupied)
+    {
+        Assert.NotNull(extras);
+        JsonObject ie = Assert.IsType<JsonObject>(extras["inspectExport"]);
+        Assert.Equal(1, ie["schemaVersion"]!.GetValue<int>());
+        Assert.Equal("gltf-rh-mirror-x", ie["coordSystem"]!.GetValue<string>());
+        Assert.NotNull(ie["templateId"]);
+        Assert.NotNull(ie["itemId"]);
+        Assert.Equal(expectedSlotId, ie["slotId"]!.GetValue<string>());
+        Assert.NotNull(ie["slotPath"]);
+        Assert.Equal(expectedOccupied, ie["occupied"]!.GetValue<bool>());
+        Assert.NotNull(ie["sourceRenderer"]);
+    }
+
+    private static void AssertVectorsClose(Vector3 expected, Vector3 actual, float tol)
+    {
+        Assert.InRange(MathF.Abs(expected.X - actual.X), 0f, tol);
+        Assert.InRange(MathF.Abs(expected.Y - actual.Y), 0f, tol);
+        Assert.InRange(MathF.Abs(expected.Z - actual.Z), 0f, tol);
+    }
+
+    private static void AssertQuaternionsClose(Quaternion expected, Quaternion actual, float tol)
+    {
+        // Quaternions q and -q represent the same rotation
+        float dot = MathF.Abs(Quaternion.Dot(Quaternion.Normalize(expected), Quaternion.Normalize(actual)));
+        Assert.InRange(1f - dot, 0f, tol);
+    }
+}

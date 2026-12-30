@@ -1,0 +1,506 @@
+using System.Numerics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using SharpGLTF.Geometry;
+using SharpGLTF.Geometry.VertexTypes;
+using SharpGLTF.Materials;
+using SharpGLTF.Memory;
+using SharpGLTF.Scenes;
+using SharpGLTF.Schema2;
+using SharpGLTF.Transforms;
+using ToolkitAlphaMode = SharpGLTF.Materials.AlphaMode;
+
+namespace InspectExport.Core;
+
+public enum MaterialAlphaMode
+{
+    Opaque,
+    Mask,
+    Blend,
+}
+
+public sealed record InspectExportNodeExtras(
+    string TemplateId,
+    string ItemId,
+    string SlotId,
+    string SlotPath,
+    bool Occupied,
+    string SourceRenderer,
+    IReadOnlyList<string>? ChildSlots = null);
+
+public sealed record InspectExportMaterialExtras(
+    string ShaderName,
+    int RenderQueue,
+    IReadOnlyList<string> TexturePropertyNames,
+    IReadOnlyList<string> FloatPropertyNames,
+    IReadOnlyList<double> FloatPropertyValues);
+
+public sealed record ExportMaterialDescriptor(
+    string Name,
+    MaterialAlphaMode AlphaMode = MaterialAlphaMode.Opaque,
+    float AlphaCutoff = 0.5f,
+    bool DoubleSided = false,
+    Vector4? BaseColorFactor = null,
+    float MetallicFactor = 1f,
+    float RoughnessFactor = 1f,
+    byte[]? BaseColorPng = null,
+    byte[]? MetallicRoughnessPng = null,
+    byte[]? NormalPng = null,
+    float NormalScale = 1f,
+    byte[]? EmissivePng = null,
+    Vector3? EmissiveFactor = null,
+    InspectExportMaterialExtras? Extras = null);
+
+public sealed record ExportMeshDescriptor(
+    string Name,
+    DecodedMeshData Geometry);
+
+public sealed record ExportNodeDescriptor(
+    string Name,
+    LocalTransform UnityLocalTransform,
+    ExportMeshDescriptor? Mesh = null,
+    InspectExportNodeExtras? Extras = null,
+    IReadOnlyList<ExportNodeDescriptor>? Children = null);
+
+public sealed record ExportSceneDescriptor(
+    string SceneName,
+    ExportNodeDescriptor RootNode,
+    IReadOnlyList<ExportMaterialDescriptor> Materials,
+    InspectExportNodeExtras RootExtras);
+
+/// <summary>
+/// Builds a self-contained glTF 2.0 binary (.glb) from Unity-space descriptors,
+/// applying mirror-X transforms, UV V-flips, winding flips, root identity normalization,
+/// and Phase 2 Blender-safe extras.inspectExport metadata.
+/// </summary>
+public static class GltfExportBuilder
+{
+    public const int SchemaVersion = 1;
+    public const string CoordinateSystemId = "gltf-rh-mirror-x";
+
+    public static byte[] BuildGlb(ExportSceneDescriptor sceneDescriptor)
+    {
+        ArgumentNullException.ThrowIfNull(sceneDescriptor);
+        ArgumentNullException.ThrowIfNull(sceneDescriptor.RootNode);
+        ArgumentNullException.ThrowIfNull(sceneDescriptor.Materials);
+        ArgumentNullException.ThrowIfNull(sceneDescriptor.RootExtras);
+
+        var sceneBuilder = new SceneBuilder(sceneDescriptor.SceneName);
+        JsonObject sceneExtras = BuildNodeExtrasJson(sceneDescriptor.RootExtras);
+        ValidateBlenderSafeExtras(sceneExtras);
+        sceneBuilder.Extras = sceneExtras;
+
+        MaterialBuilder[] materials = BuildMaterials(sceneDescriptor.Materials);
+        MaterialBuilder fallbackMaterial = new MaterialBuilder("inspect_export_default")
+            .WithMetallicRoughnessShader()
+            .WithAlpha(ToolkitAlphaMode.OPAQUE)
+            .WithBaseColor(Vector4.One)
+            .WithMetallicRoughness(0f, 0.8f);
+
+        // Root node is always normalized to identity TRS per Phase 1 contract and always carries root extras
+        NodeBuilder rootNodeBuilder = CreateNodeBuilder(
+            sceneDescriptor.RootNode,
+            parent: null,
+            forceIdentityTransform: true,
+            fallbackExtras: sceneDescriptor.RootExtras);
+        AttachNodeAndChildren(sceneBuilder, sceneDescriptor.RootNode, rootNodeBuilder, materials, fallbackMaterial);
+
+        ModelRoot model = sceneBuilder.ToGltf2();
+        model.Asset.Generator = "InspectExport";
+        model.Asset.Extras = null; // Never emit asset.extras (dropped by Blender)
+
+        using var ms = new MemoryStream();
+        model.WriteGLB(ms);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Validates that a JSON extras tree contains only Blender IDPropertyGroup-safe values
+    /// (no nulls, no mixed-type arrays, and no arrays of objects/arrays).
+    /// </summary>
+    public static void ValidateBlenderSafeExtras(JsonNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ValidateNodeRecursive(node, path: "$");
+    }
+
+    private static void ValidateNodeRecursive(JsonNode node, string path)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (kvp.Value is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Null JSON value at '{path}.{kvp.Key}' is not safe for Blender IDPropertyGroup extras.");
+                }
+                ValidateNodeRecursive(kvp.Value, $"{path}.{kvp.Key}");
+            }
+            return;
+        }
+
+        if (node is JsonArray arr)
+        {
+            string? expectedKind = null;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                JsonNode? elem = arr[i];
+                if (elem is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Null array element at '{path}[{i}]' is not safe for Blender IDPropertyGroup extras.");
+                }
+
+                if (elem is JsonObject or JsonArray)
+                {
+                    throw new InvalidOperationException(
+                        $"Nested container at '{path}[{i}]' is not safe for Blender IDPropertyGroup arrays.");
+                }
+
+                JsonValueKind kind = elem.GetValueKind();
+                string normalizedKind = kind switch
+                {
+                    JsonValueKind.True or JsonValueKind.False => "bool",
+                    JsonValueKind.Number => "number",
+                    JsonValueKind.String => "string",
+                    _ => kind.ToString(),
+                };
+
+                if (expectedKind is null)
+                {
+                    expectedKind = normalizedKind;
+                }
+                else if (expectedKind != normalizedKind)
+                {
+                    throw new InvalidOperationException(
+                        $"Mixed-type JSON array at '{path}' (expected '{expectedKind}', found '{normalizedKind}' at index {i}) corrupts Blender IDPropertyGroup.");
+                }
+            }
+        }
+    }
+
+    private static MaterialBuilder[] BuildMaterials(IReadOnlyList<ExportMaterialDescriptor> descriptors)
+    {
+        var result = new MaterialBuilder[descriptors.Count];
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            ExportMaterialDescriptor desc = descriptors[i];
+            var mat = new MaterialBuilder(desc.Name)
+                .WithMetallicRoughnessShader()
+                .WithAlpha(MapAlphaMode(desc.AlphaMode), desc.AlphaCutoff)
+                .WithDoubleSide(desc.DoubleSided);
+
+            Vector4 baseColorFactor = desc.BaseColorFactor ?? Vector4.One;
+            if (desc.BaseColorPng is not null)
+            {
+                mat.WithBaseColor(ImageBuilder.From(new MemoryImage(desc.BaseColorPng), $"{desc.Name}_baseColor"), baseColorFactor);
+            }
+            else
+            {
+                mat.WithBaseColor(baseColorFactor);
+            }
+
+            if (desc.MetallicRoughnessPng is not null)
+            {
+                mat.WithMetallicRoughness(
+                    ImageBuilder.From(new MemoryImage(desc.MetallicRoughnessPng), $"{desc.Name}_metallicRoughness"),
+                    desc.MetallicFactor,
+                    desc.RoughnessFactor);
+            }
+            else
+            {
+                mat.WithMetallicRoughness(desc.MetallicFactor, desc.RoughnessFactor);
+            }
+
+            if (desc.NormalPng is not null)
+            {
+                mat.WithNormal(ImageBuilder.From(new MemoryImage(desc.NormalPng), $"{desc.Name}_normal"), desc.NormalScale);
+            }
+
+            Vector3 emissiveFactor = desc.EmissiveFactor ?? Vector3.Zero;
+            if (desc.EmissivePng is not null)
+            {
+                mat.WithEmissive(
+                    ImageBuilder.From(new MemoryImage(desc.EmissivePng), $"{desc.Name}_emissive"),
+                    emissiveFactor == Vector3.Zero ? Vector3.One : emissiveFactor,
+                    1f);
+            }
+            else if (emissiveFactor != Vector3.Zero)
+            {
+                mat.WithEmissive(emissiveFactor, 1f);
+            }
+
+            if (desc.Extras is not null)
+            {
+                JsonObject matExtras = BuildMaterialExtrasJson(desc.Extras);
+                ValidateBlenderSafeExtras(matExtras);
+                mat.Extras = matExtras;
+            }
+
+            result[i] = mat;
+        }
+
+        return result;
+    }
+
+    private static ToolkitAlphaMode MapAlphaMode(MaterialAlphaMode mode) => mode switch
+    {
+        MaterialAlphaMode.Opaque => ToolkitAlphaMode.OPAQUE,
+        MaterialAlphaMode.Mask => ToolkitAlphaMode.MASK,
+        MaterialAlphaMode.Blend => ToolkitAlphaMode.BLEND,
+        _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unsupported alpha mode."),
+    };
+
+    private static NodeBuilder CreateNodeBuilder(
+        ExportNodeDescriptor descriptor,
+        NodeBuilder? parent,
+        bool forceIdentityTransform,
+        InspectExportNodeExtras? fallbackExtras = null)
+    {
+        NodeBuilder node = parent is null ? new NodeBuilder(descriptor.Name) : parent.CreateNode(descriptor.Name);
+
+        LocalTransform gltfTransform = forceIdentityTransform
+            ? LocalTransform.Identity
+            : CoordTransform.MirrorTransform(descriptor.UnityLocalTransform);
+
+        node.LocalTransform = new AffineTransform(
+            gltfTransform.Scale,
+            gltfTransform.Rotation,
+            gltfTransform.Translation);
+
+        InspectExportNodeExtras? nodeExtras = descriptor.Extras ?? fallbackExtras;
+        if (nodeExtras is not null)
+        {
+            JsonObject extras = BuildNodeExtrasJson(nodeExtras);
+            ValidateBlenderSafeExtras(extras);
+            node.Extras = extras;
+        }
+
+        return node;
+    }
+
+    private static void AttachNodeAndChildren(
+        SceneBuilder sceneBuilder,
+        ExportNodeDescriptor descriptor,
+        NodeBuilder nodeBuilder,
+        MaterialBuilder[] materials,
+        MaterialBuilder fallbackMaterial)
+    {
+        if (descriptor.Mesh is not null)
+        {
+            IMeshBuilder<MaterialBuilder> mesh = BuildMesh(descriptor.Mesh, materials, fallbackMaterial);
+            sceneBuilder.AddRigidMesh(mesh, nodeBuilder);
+        }
+        else
+        {
+            sceneBuilder.AddNode(nodeBuilder);
+        }
+
+        if (descriptor.Children is null)
+        {
+            return;
+        }
+
+        foreach (ExportNodeDescriptor childDesc in descriptor.Children)
+        {
+            NodeBuilder childBuilder = CreateNodeBuilder(childDesc, parent: nodeBuilder, forceIdentityTransform: false);
+            AttachNodeAndChildren(sceneBuilder, childDesc, childBuilder, materials, fallbackMaterial);
+        }
+    }
+
+    private static IMeshBuilder<MaterialBuilder> BuildMesh(
+        ExportMeshDescriptor meshDesc,
+        MaterialBuilder[] materials,
+        MaterialBuilder fallbackMaterial)
+    {
+        DecodedMeshData geo = meshDesc.Geometry;
+        bool hasUv1 = geo.Uv1 is not null;
+        bool hasColor = geo.Colors is not null;
+
+        if (hasColor && hasUv1)
+        {
+            return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
+                new VertexColor1Texture2(
+                    g.Colors![i],
+                    GetFlippedUv(g.Uv0, i),
+                    GetFlippedUv(g.Uv1, i)));
+        }
+
+        if (hasColor)
+        {
+            return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
+                new VertexColor1Texture1(
+                    g.Colors![i],
+                    GetFlippedUv(g.Uv0, i)));
+        }
+
+        if (hasUv1)
+        {
+            return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
+                new VertexTexture2(
+                    GetFlippedUv(g.Uv0, i),
+                    GetFlippedUv(g.Uv1, i)));
+        }
+
+        return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
+            new VertexTexture1(GetFlippedUv(g.Uv0, i)));
+    }
+
+    private static MeshBuilder<VertexPositionNormal, TMaterial, VertexEmpty> BuildMeshTyped<TMaterial>(
+        ExportMeshDescriptor meshDesc,
+        MaterialBuilder[] materials,
+        MaterialBuilder fallbackMaterial,
+        Func<int, DecodedMeshData, TMaterial> materialVertexFactory)
+        where TMaterial : struct, IVertexMaterial
+    {
+        DecodedMeshData geo = meshDesc.Geometry;
+        var mesh = new MeshBuilder<VertexPositionNormal, TMaterial, VertexEmpty>(meshDesc.Name);
+
+        var positions = new Vector3[geo.Positions.Length];
+        for (int i = 0; i < geo.Positions.Length; i++)
+        {
+            positions[i] = CoordTransform.MirrorPosition(geo.Positions[i]);
+        }
+
+        Vector3[]? normals = null;
+        if (geo.Normals is not null)
+        {
+            normals = new Vector3[geo.Normals.Length];
+            for (int i = 0; i < geo.Normals.Length; i++)
+            {
+                Vector3 mirrored = CoordTransform.MirrorNormal(geo.Normals[i]);
+                normals[i] = mirrored.LengthSquared() > 1e-12f ? Vector3.Normalize(mirrored) : Vector3.UnitY;
+            }
+        }
+
+        foreach (SubMeshIndices subMesh in geo.SubMeshes)
+        {
+            MaterialBuilder mat = (subMesh.MaterialIndex >= 0 && subMesh.MaterialIndex < materials.Length)
+                ? materials[subMesh.MaterialIndex]
+                : fallbackMaterial;
+
+            PrimitiveBuilder<MaterialBuilder, VertexPositionNormal, TMaterial, VertexEmpty> prim = mesh.UsePrimitive(mat);
+
+            int[] idx = subMesh.Indices;
+            if (idx.Length % 3 != 0)
+            {
+                throw new ArgumentException($"Submesh indices length ({idx.Length}) must be a multiple of 3.");
+            }
+
+            for (int t = 0; t < idx.Length; t += 3)
+            {
+                // Flip triangle winding (i0, i1, i2) -> (i0, i2, i1) to match mirror-X handedness change
+                var (i0, i1, i2) = CoordTransform.FlipTriangleWinding(idx[t], idx[t + 1], idx[t + 2]);
+
+                Vector3 p0 = positions[i0];
+                Vector3 p1 = positions[i1];
+                Vector3 p2 = positions[i2];
+
+                Vector3 n0, n1, n2;
+                if (normals is not null)
+                {
+                    n0 = normals[i0];
+                    n1 = normals[i1];
+                    n2 = normals[i2];
+                }
+                else
+                {
+                    Vector3 faceNormal = Vector3.Cross(p1 - p0, p2 - p0);
+                    faceNormal = faceNormal.LengthSquared() > 1e-12f ? Vector3.Normalize(faceNormal) : Vector3.UnitY;
+                    n0 = n1 = n2 = faceNormal;
+                }
+
+                var v0 = new VertexBuilder<VertexPositionNormal, TMaterial, VertexEmpty>(
+                    new VertexPositionNormal(p0, n0), materialVertexFactory(i0, geo));
+                var v1 = new VertexBuilder<VertexPositionNormal, TMaterial, VertexEmpty>(
+                    new VertexPositionNormal(p1, n1), materialVertexFactory(i1, geo));
+                var v2 = new VertexBuilder<VertexPositionNormal, TMaterial, VertexEmpty>(
+                    new VertexPositionNormal(p2, n2), materialVertexFactory(i2, geo));
+
+                prim.AddTriangle(v0, v1, v2);
+            }
+        }
+
+        return mesh;
+    }
+
+    private static Vector2 GetFlippedUv(Vector2[]? uvs, int index)
+        => uvs is not null ? CoordTransform.FlipUv(uvs[index]) : Vector2.Zero;
+
+    private static JsonObject BuildNodeExtrasJson(InspectExportNodeExtras extras)
+    {
+        var inner = new JsonObject
+        {
+            ["schemaVersion"] = SchemaVersion,
+            ["coordSystem"] = CoordinateSystemId,
+            ["templateId"] = extras.TemplateId,
+            ["itemId"] = extras.ItemId,
+            ["slotId"] = extras.SlotId,
+            ["slotPath"] = extras.SlotPath,
+            ["occupied"] = extras.Occupied,
+            ["sourceRenderer"] = extras.SourceRenderer,
+        };
+
+        if (extras.ChildSlots is not null && extras.ChildSlots.Count > 0)
+        {
+            var slots = new JsonArray();
+            foreach (string slot in extras.ChildSlots)
+            {
+                slots.Add(slot);
+            }
+            inner["childSlots"] = slots;
+        }
+
+        return new JsonObject { ["inspectExport"] = inner };
+    }
+
+    private static JsonObject BuildMaterialExtrasJson(InspectExportMaterialExtras extras)
+    {
+        if (extras.FloatPropertyNames.Count != extras.FloatPropertyValues.Count)
+        {
+            throw new ArgumentException(
+                $"Material '{extras.ShaderName}' FloatPropertyNames count ({extras.FloatPropertyNames.Count}) " +
+                $"must match FloatPropertyValues count ({extras.FloatPropertyValues.Count}).");
+        }
+
+        var inner = new JsonObject
+        {
+            ["schemaVersion"] = SchemaVersion,
+            ["shaderName"] = extras.ShaderName,
+            ["renderQueue"] = extras.RenderQueue,
+        };
+
+        if (extras.TexturePropertyNames.Count > 0)
+        {
+            var texProps = new JsonArray();
+            foreach (string name in extras.TexturePropertyNames)
+            {
+                texProps.Add(name);
+            }
+            inner["textureProperties"] = texProps;
+        }
+
+        if (extras.FloatPropertyNames.Count > 0)
+        {
+            var floatNames = new JsonArray();
+            foreach (string name in extras.FloatPropertyNames)
+            {
+                floatNames.Add(name);
+            }
+            inner["floatPropertyNames"] = floatNames;
+        }
+
+        if (extras.FloatPropertyValues.Count > 0)
+        {
+            var floatValues = new JsonArray();
+            foreach (double value in extras.FloatPropertyValues)
+            {
+                floatValues.Add(value);
+            }
+            inner["floatPropertyValues"] = floatValues;
+        }
+
+        return new JsonObject { ["inspectExport"] = inner };
+    }
+}
