@@ -45,4 +45,27 @@
     <Copy SourceFiles="@(_DeployFiles)" DestinationFolder="$(_DeployDir)" SkipUnchangedFiles="false" />
     <Message Importance="High" Text="Deployed InspectExport to $(_DeployDir)" />
   </Target>
+
+  <Target Name="PackRelease" DependsOnTargets="Build">
+    <PropertyGroup>
+      <_ReleaseStageDir>$(IntermediateOutputPath)release-stage</_ReleaseStageDir>
+      <_ReleasePluginDir>$(_ReleaseStageDir)\BepInEx\plugins\InspectExport</_ReleasePluginDir>
+      <_ReleaseDistDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\dist'))</_ReleaseDistDir>
+      <_ReleaseZipPath>$(_ReleaseDistDir)\InspectExport-$(Version)-spt5.0.zip</_ReleaseZipPath>
+      <_RepoLicensePath>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\LICENSE'))</_RepoLicensePath>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ReleaseFiles Include="$(OutputPath)InspectExport.Plugin.dll" />
+      <_ReleaseFiles Include="$(OutputPath)InspectExport.Core.dll" />
+      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Core.dll" />
+      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Runtime.dll" />
+      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Toolkit.dll" />
+      <_ReleaseFiles Include="$(_RepoLicensePath)" Condition="Exists('$(_RepoLicensePath)')" />
+    </ItemGroup>
+    <RemoveDir Directories="$(_ReleaseStageDir)" />
+    <MakeDir Directories="$(_ReleasePluginDir);$(_ReleaseDistDir)" />
+    <Copy SourceFiles="@(_ReleaseFiles)" DestinationFolder="$(_ReleasePluginDir)" SkipUnchangedFiles="false" />
+    <ZipDirectory SourceDirectory="$(_ReleaseStageDir)" DestinationFile="$(_ReleaseZipPath)" Overwrite="true" />
+    <Message Importance="High" Text="Packed InspectExport release archive -> $(_ReleaseZipPath)" />
+  </Target>
 </Project>

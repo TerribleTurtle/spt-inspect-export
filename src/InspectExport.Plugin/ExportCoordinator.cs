@@ -6,6 +6,7 @@ using EFT.InventoryLogic;
 using EFT.UI.WeaponModding;
 using InspectExport.Core;
 using InspectExport.Plugin.Extraction;
+using InspectExport.Plugin.Patches;
 using UnityEngine;
 
 namespace InspectExport.Plugin;
@@ -32,7 +33,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
         return TryExportPreview(preview);
     }
 
-    public bool TryExportPreview(WeaponPreview preview)
+    public bool TryExportPreview(WeaponPreview? preview)
     {
         if (_isExporting)
         {
@@ -40,9 +41,12 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             return false;
         }
 
-        if (preview == null || preview._originalObject == null)
+        if (preview == null ||
+            preview.gameObject == null ||
+            !preview.gameObject.activeInHierarchy ||
+            preview._originalObject == null)
         {
-            _logger.LogWarning("[InspectExport] Preview has no loaded 3D object yet.");
+            _logger.LogWarning("[InspectExport] Preview has no active loaded 3D object yet.");
             Notify("InspectExport: Wait for the 3D preview to finish loading.");
             return false;
         }
@@ -132,6 +136,12 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
 
     private static WeaponPreview? FindTopActivePreview()
     {
+        WeaponPreview? tracked = PreviewTracker.TryGetTopActivePreview();
+        if (tracked != null)
+        {
+            return tracked;
+        }
+
         var all = UnityEngine.Object.FindObjectsOfType<WeaponPreview>();
         if (all is null)
         {
