@@ -1,4 +1,5 @@
 using EFT.InventoryLogic;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using InspectExport.Core;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -7,16 +8,10 @@ using SysVector3 = System.Numerics.Vector3;
 
 namespace InspectExport.Plugin.Extraction;
 
-internal sealed record CollectedSceneResult(
-    ExportSceneDescriptor Scene,
-    int ExportedMeshCount,
-    int OccupiedSocketCount,
-    int EmptySocketCount,
-    int SkippedRendererCount);
-
 /// <summary>
-/// Walks WeaponPreview._originalObject to build an ExportSceneDescriptor with LOD0 filtering,
-/// ShadowsOnly/VFX skipping, full occupied + empty mod_* socket hierarchies, and EFT item/slot extras.
+/// Walks WeaponPreview._originalObject on the Unity main thread to capture a pure-C#
+/// CapturedSceneSnapshot with LOD0 filtering, ShadowsOnly/VFX skipping, full occupied + empty
+/// mod_* socket hierarchies, and EFT item/slot extras. Zero PNG encoding or .bundle disk I/O runs here.
 /// </summary>
 internal sealed class HierarchyCollector(
     MeshExtractor meshExtractor,
@@ -27,12 +22,9 @@ internal sealed class HierarchyCollector(
     private readonly TextureExtractor _textureExtractor = textureExtractor;
     private readonly bool _includeEmptySockets = includeEmptySockets;
 
-    private int _meshCount;
-    private int _occupiedSockets;
-    private int _emptySockets;
     private int _skippedRenderers;
 
-    public CollectedSceneResult Collect(GameObject rootObject, Item? rootItem, string sceneName)
+    public CapturedSceneSnapshot CaptureSnapshot(GameObject rootObject, Item? rootItem, string sceneName)
     {
         HashSet<IntPtr> lodExcludedRenderers = CollectLod1PlusRenderers(rootObject);
         Dictionary<string, Slot> rootSlotMap = BuildDirectSlotMap(rootItem);
@@ -50,7 +42,7 @@ internal sealed class HierarchyCollector(
             SourceRenderer: "None",
             ChildSlots: rootChildSlots.Count > 0 ? rootChildSlots : null);
 
-        ExportNodeDescriptor rootNode = WalkNode(
+        CapturedNodeSnapshot rootNode = WalkNode(
             rootObject.transform,
             currentItem: rootItem,
             currentSlotMap: rootSlotMap,
@@ -61,21 +53,17 @@ internal sealed class HierarchyCollector(
 
         InspectExportNodeExtras resolvedRootExtras = rootNode.Extras ?? rootExtras;
 
-        var scene = new ExportSceneDescriptor(
+        return new CapturedSceneSnapshot(
             SceneName: sceneName,
             RootNode: rootNode,
-            Materials: _textureExtractor.Materials,
-            RootExtras: resolvedRootExtras);
-
-        return new CollectedSceneResult(
-            Scene: scene,
-            ExportedMeshCount: _meshCount,
-            OccupiedSocketCount: _occupiedSockets,
-            EmptySocketCount: _emptySockets,
-            SkippedRendererCount: _skippedRenderers);
+            Materials: _textureExtractor.MaterialSnapshots.ToArray(),
+            RootExtras: resolvedRootExtras,
+            IncludeEmptySockets: _includeEmptySockets,
+            SkippedRendererCount: _skippedRenderers,
+            ImmediateFailedMeshCount: _meshExtractor.FailedCount);
     }
 
-    private ExportNodeDescriptor? WalkNode(
+    private CapturedNodeSnapshot? WalkNode(
         Transform transform,
         Item? currentItem,
         Dictionary<string, Slot> currentSlotMap,
@@ -113,21 +101,21 @@ internal sealed class HierarchyCollector(
             }
         }
 
-        // Extract geometry on this GameObject (if active and visible LOD0)
-        ExportMeshDescriptor? meshDescriptor = null;
+        // Capture geometry source + material snapshots on this GameObject (if active and visible LOD0)
+        CapturedMeshSnapshot? meshSnapshot = null;
         string sourceRenderer = "None";
 
         if (go.activeInHierarchy)
         {
-            (meshDescriptor, sourceRenderer) = TryExtractRendererMesh(go, lodExcludedRenderers);
+            (meshSnapshot, sourceRenderer) = TryCaptureRendererMesh(go, lodExcludedRenderers);
         }
 
         // Recurse into children
-        var children = new List<ExportNodeDescriptor>();
+        var children = new List<CapturedNodeSnapshot>();
         for (int i = 0; i < transform.childCount; i++)
         {
             Transform childTf = transform.GetChild(i);
-            ExportNodeDescriptor? childNode = WalkNode(
+            CapturedNodeSnapshot? childNode = WalkNode(
                 childTf,
                 currentItem: childItem,
                 currentSlotMap: childSlotMap,
@@ -141,7 +129,7 @@ internal sealed class HierarchyCollector(
             }
         }
 
-        bool hasGeometryOrChildren = meshDescriptor is not null || children.Count > 0;
+        bool hasGeometryOrChildren = meshSnapshot is not null || children.Count > 0;
         if (!isRoot && !hasGeometryOrChildren)
         {
             if (!isSocket || !_includeEmptySockets)
@@ -150,21 +138,14 @@ internal sealed class HierarchyCollector(
             }
         }
 
+        bool hasContainedSlotItem = matchedSlot?.ContainedItem is not null;
         InspectExportNodeExtras? nodeExtras = isRoot && rootExtras is not null
             ? rootExtras with { SourceRenderer = sourceRenderer }
             : null;
+
         if (isSocket)
         {
-            bool occupied = (matchedSlot?.ContainedItem is not null) || children.Count > 0 || meshDescriptor is not null;
-            if (occupied)
-            {
-                _occupiedSockets++;
-            }
-            else
-            {
-                _emptySockets++;
-            }
-
+            bool occupied = hasContainedSlotItem || children.Count > 0 || meshSnapshot is not null;
             Item? socketItem = matchedSlot?.ContainedItem;
             List<string>? subSlots = socketItem is not null && childSlotMap.Count > 0
                 ? childSlotMap.Keys.ToList()
@@ -179,7 +160,7 @@ internal sealed class HierarchyCollector(
                 SourceRenderer: sourceRenderer,
                 ChildSlots: subSlots);
         }
-        else if (!isRoot && meshDescriptor is not null)
+        else if (!isRoot && meshSnapshot is not null)
         {
             nodeExtras = new InspectExportNodeExtras(
                 TemplateId: currentItem?.TemplateId.ToString() ?? string.Empty,
@@ -190,25 +171,24 @@ internal sealed class HierarchyCollector(
                 SourceRenderer: sourceRenderer);
         }
 
-        if (meshDescriptor is not null)
-        {
-            _meshCount++;
-        }
-
         var localTransform = new LocalTransform(
             new SysVector3(transform.localPosition.x, transform.localPosition.y, transform.localPosition.z),
             new SysQuaternion(transform.localRotation.x, transform.localRotation.y, transform.localRotation.z, transform.localRotation.w),
             new SysVector3(transform.localScale.x, transform.localScale.y, transform.localScale.z));
 
-        return new ExportNodeDescriptor(
+        return new CapturedNodeSnapshot(
             Name: transform.name,
             UnityLocalTransform: localTransform,
-            Mesh: meshDescriptor,
+            IsRoot: isRoot,
+            IsSocket: isSocket,
+            HasContainedSlotItem: hasContainedSlotItem,
+            SourceRenderer: sourceRenderer,
+            Mesh: meshSnapshot,
             Extras: nodeExtras,
             Children: children.Count > 0 ? children : null);
     }
 
-    private (ExportMeshDescriptor? Mesh, string SourceRenderer) TryExtractRendererMesh(
+    private (CapturedMeshSnapshot? Mesh, string SourceRenderer) TryCaptureRendererMesh(
         GameObject go,
         HashSet<IntPtr> lodExcludedRenderers)
     {
@@ -221,15 +201,15 @@ internal sealed class HierarchyCollector(
                 return (null, "None");
             }
 
-            DecodedMeshData? decoded = _meshExtractor.ExtractFromSkinnedMeshRenderer(smr);
-            if (decoded is null)
+            CapturedMeshSource? meshSource = _meshExtractor.CaptureFromSkinnedMeshRenderer(smr);
+            if (meshSource is null)
             {
                 return (null, "None");
             }
 
-            DecodedMeshData remapped = RemapSubMeshMaterials(decoded, smr.sharedMaterials);
+            int[] materialIndices = CaptureSharedMaterials(smr.sharedMaterials, meshSource);
             string meshName = (smr.sharedMesh != null ? smr.sharedMesh.name : null) ?? go.name;
-            return (new ExportMeshDescriptor(meshName, remapped), "SkinnedMeshRenderer");
+            return (new CapturedMeshSnapshot(meshName, meshSource, materialIndices), "SkinnedMeshRenderer");
         }
 
         MeshRenderer? mr = go.GetComponent<MeshRenderer>();
@@ -247,36 +227,56 @@ internal sealed class HierarchyCollector(
                 return (null, "None");
             }
 
-            DecodedMeshData? decoded = _meshExtractor.ExtractFromMeshFilter(mf);
-            if (decoded is null)
+            CapturedMeshSource? meshSource = _meshExtractor.CaptureFromMeshFilter(mf);
+            if (meshSource is null)
             {
                 return (null, "None");
             }
 
-            DecodedMeshData remapped = RemapSubMeshMaterials(decoded, mr.sharedMaterials);
+            int[] materialIndices = CaptureSharedMaterials(mr.sharedMaterials, meshSource);
             string meshName = (mf.sharedMesh != null ? mf.sharedMesh.name : null) ?? go.name;
-            return (new ExportMeshDescriptor(meshName, remapped), "MeshRenderer");
+            return (new CapturedMeshSnapshot(meshName, meshSource, materialIndices), "MeshRenderer");
         }
 
         return (null, "None");
     }
 
-    private DecodedMeshData RemapSubMeshMaterials(
-        DecodedMeshData geometry,
-        Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Material>? sharedMaterials)
+    private int[] CaptureSharedMaterials(
+        Il2CppReferenceArray<Material>? sharedMaterials,
+        CapturedMeshSource meshSource)
     {
-        var remapped = new SubMeshIndices[geometry.SubMeshes.Length];
-        for (int i = 0; i < geometry.SubMeshes.Length; i++)
+        if (sharedMaterials is null || sharedMaterials.Length == 0)
         {
-            SubMeshIndices sm = geometry.SubMeshes[i];
-            Material? mat = (sharedMaterials is not null && sm.MaterialIndex >= 0 && sm.MaterialIndex < sharedMaterials.Length)
-                ? sharedMaterials[sm.MaterialIndex]
-                : (sharedMaterials is { Length: > 0 } ? sharedMaterials[0] : null);
-            int globalMatIndex = _textureExtractor.GetOrAddMaterial(mat);
-            remapped[i] = new SubMeshIndices(globalMatIndex, sm.Indices);
+            return [];
         }
 
-        return geometry with { SubMeshes = remapped };
+        if (meshSource.ImmediateGeometry is DecodedMeshData geo)
+        {
+            var indices = new int[sharedMaterials.Length];
+            Array.Fill(indices, -1);
+            for (int i = 0; i < geo.SubMeshes.Length; i++)
+            {
+                int slot = geo.SubMeshes[i].MaterialIndex;
+                int targetSlot = (slot >= 0 && slot < sharedMaterials.Length) ? slot : 0;
+                if (indices[targetSlot] < 0)
+                {
+                    indices[targetSlot] = _textureExtractor.GetOrAddMaterial(sharedMaterials[targetSlot]);
+                }
+            }
+            return indices;
+        }
+
+        int reachableCount = meshSource.DeferredQuery is DeferredBundleMeshQuery query
+            ? Math.Min(sharedMaterials.Length, Math.Max(1, query.SubMeshCount))
+            : sharedMaterials.Length;
+
+        var deferredIndices = new int[reachableCount];
+        for (int i = 0; i < reachableCount; i++)
+        {
+            deferredIndices[i] = _textureExtractor.GetOrAddMaterial(sharedMaterials[i]);
+        }
+
+        return deferredIndices;
     }
 
     private static bool ShouldSkipRenderer(Renderer renderer, HashSet<IntPtr> lodExcludedRenderers)

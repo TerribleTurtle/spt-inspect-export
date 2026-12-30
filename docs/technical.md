@@ -10,12 +10,12 @@ Inspect Export is split into three focused components:
 
 1. `src/InspectExport.Core` (`net10.0`, zero Unity/SPT dependencies):
    - Pure C# Unity `6000.5.7f1` `.bundle` mesh reader (`UnityBundleMeshReader`, `VertexBufferDecoder`).
-   - Coordinate and UV conversion (`CoordTransform`), hierarchy normalization (`SceneHierarchyNormalizer`), normal/specular texture packing (`TextureChannelPacker`), glTF 2.0 `.glb` serialization via `SharpGLTF.Toolkit` (`GltfExportBuilder`), and UI button layout math (`UiButtonPlacement`).
+   - Coordinate and UV conversion (`CoordTransform`), hierarchy normalization (`SceneHierarchyNormalizer`), normal/specular texture packing and lossless `Fast`/`Compact` PNG encoding (`TextureChannelPacker`), off-thread parallel snapshot compilation (`ExportSnapshotPipeline`), glTF 2.0 `.glb` serialization via `SharpGLTF.Toolkit` (`GltfExportBuilder`), and UI button layout math (`UiButtonPlacement`).
    - Fully unit-tested on any clean clone without a local SPT installation.
 2. `src/InspectExport.Plugin` (`net10.0`, `BepInEx.Unity.IL2CPP`):
    - Client-side BepInEx plugin (`com.terribleturtle.inspectexport`) targeting SPT 5.0 (`BepInEx.Unity.IL2CPP`).
    - Injects `EXPORT` into `ItemSpecificationPanel` and `EXPORT GLB` into `EditBuildScreen` and `WeaponModdingScreen` while dynamically tracking sibling button layout (coexisting with `UIFixes`).
-   - Captures live preview hierarchy, reads LOD0 geometry, blits GPU textures via format-aware `RenderTexture` passes, and writes atomic `.glb` files to disk.
+   - Splits export into a brief Unity main-thread snapshot phase (hierarchy, LOD0 geometry/bundle queries, and format-aware GPU `RenderTexture` blits) and a background worker phase (parallel `.bundle` parsing, parallel PNG encoding, `.glb` serialization, atomic file write, and main-thread toast dispatch via `MainThreadDispatcher`).
 3. `blender/inspect_export` (Blender 4.2+ / 5.3+ Extension):
    - Pure Python `bpy` extension (`inspect_export`) consuming `extras.inspectExport` metadata for quick importing, non-destructive exploded views, studio lookdev, reversible materials, and socket kitbashing.
 

@@ -42,7 +42,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 3. Launch SPT 5.0, open any Inspect, Edit Preset, or Weapon Modding screen, wait for the 3D preview to finish loading, and click `EXPORT` or `EXPORT GLB`.
 
 > Good to know before exporting:
-> - Brief pause on complex builds: heavily modded weapons can freeze the game for roughly 5 to 10 seconds while textures are captured and compressed. This is normal; wait for the confirmation notification instead of closing the game.
+> - Background export: clicking `EXPORT` or `EXPORT GLB` captures the preview on the main thread (typically a brief hitch) and then encodes textures and writes the `.glb` in the background, so you can keep browsing or close the Inspect window right away. Wait for the completion notification before opening the file.
 > - Texture resolution follows your graphics settings: exported textures match your active in-game Texture Quality setting. Set Texture Quality to High for full-resolution exports (Medium and Low export smaller mip levels).
 
 ### 2. Companion Blender Extension (4.2+ / 5.3+)
@@ -65,6 +65,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 | `General / Export Directory` | `Downloads\InspectExport` | Output folder for exported `.glb` files. |
 | `Export / Include Empty Sockets` | `true` | Preserve unoccupied `mod_*` sockets as empty nodes for Blender snapping. |
 | `Export / Overwrite Existing` | `false` | Overwrite `<ItemName>.glb` instead of appending a timestamp to each export. |
+| `Export / Texture Compression` | `Fast` | Lossless PNG preset: `Fast` (quickest background exports) or `Compact` (smallest `.glb` files). Both are 100% lossless. |
 
 ### Blender Extension Preferences
 

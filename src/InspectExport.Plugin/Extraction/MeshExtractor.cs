@@ -8,18 +8,18 @@ using SysVector4 = System.Numerics.Vector4;
 namespace InspectExport.Plugin.Extraction;
 
 /// <summary>
-/// Extracts Unity Mesh geometry via CPU arrays (when readable), SkinnedMeshRenderer.BakeMesh,
-/// or Unity 6000.5 disk .bundle parsing (when isReadable == false).
+/// Captures Unity Mesh geometry on the main thread via CPU arrays (when readable) or
+/// SkinnedMeshRenderer.BakeMesh, and emits lightweight pure-C# DeferredBundleMeshQuery descriptors
+/// for non-readable meshes so .bundle disk I/O and LZ4 decompression run off the main thread.
 /// </summary>
-internal sealed class MeshExtractor(ManualLogSource logger, ItemBundleLookup bundleLookup)
+internal sealed class MeshExtractor(ManualLogSource logger)
 {
     private readonly ManualLogSource _logger = logger;
-    private readonly ItemBundleLookup _bundleLookup = bundleLookup;
-    private readonly Dictionary<IntPtr, DecodedMeshData?> _staticMeshCache = [];
+    private readonly Dictionary<IntPtr, CapturedMeshSource?> _staticMeshCache = [];
 
     public int FailedCount { get; private set; }
 
-    public DecodedMeshData? ExtractFromMeshFilter(MeshFilter meshFilter)
+    public CapturedMeshSource? CaptureFromMeshFilter(MeshFilter meshFilter)
     {
         Mesh? mesh = meshFilter.sharedMesh;
         if (mesh == null)
@@ -27,10 +27,10 @@ internal sealed class MeshExtractor(ManualLogSource logger, ItemBundleLookup bun
             return null;
         }
 
-        return ExtractStaticMesh(mesh);
+        return CaptureStaticMesh(mesh);
     }
 
-    public DecodedMeshData? ExtractFromSkinnedMeshRenderer(SkinnedMeshRenderer smr)
+    public CapturedMeshSource? CaptureFromSkinnedMeshRenderer(SkinnedMeshRenderer smr)
     {
         Mesh? baked = null;
         try
@@ -42,7 +42,7 @@ internal sealed class MeshExtractor(ManualLogSource logger, ItemBundleLookup bun
                 DecodedMeshData? decoded = ReadReadableUnityMesh(baked);
                 if (decoded is not null)
                 {
-                    return decoded;
+                    return CapturedMeshSource.Immediate(decoded);
                 }
             }
         }
@@ -59,40 +59,47 @@ internal sealed class MeshExtractor(ManualLogSource logger, ItemBundleLookup bun
         }
 
         Mesh? shared = smr.sharedMesh;
-        return shared != null ? ExtractStaticMesh(shared) : null;
+        return shared != null ? CaptureStaticMesh(shared) : null;
     }
 
-    private DecodedMeshData? ExtractStaticMesh(Mesh mesh)
+    private CapturedMeshSource? CaptureStaticMesh(Mesh mesh)
     {
-        if (_staticMeshCache.TryGetValue(mesh.Pointer, out DecodedMeshData? cached))
+        if (_staticMeshCache.TryGetValue(mesh.Pointer, out CapturedMeshSource? cached))
         {
             return cached;
         }
 
-        DecodedMeshData? result = null;
+        CapturedMeshSource? result = null;
         try
         {
             if (mesh.isReadable)
             {
-                result = ReadReadableUnityMesh(mesh);
+                DecodedMeshData? decoded = ReadReadableUnityMesh(mesh);
+                if (decoded is not null)
+                {
+                    result = CapturedMeshSource.Immediate(decoded);
+                }
             }
             else
             {
-                ParsedBundleMesh? bundleMesh = _bundleLookup.TryFindMesh(mesh);
-                if (bundleMesh is not null)
+                int vertexCount = mesh.vertexCount;
+                int subMeshCount = mesh.subMeshCount;
+                if (vertexCount > 0 && subMeshCount > 0)
                 {
-                    result = bundleMesh.Geometry;
-                }
-                else
-                {
-                    _logger.LogWarning(
-                        $"[MeshExtractor] Could not resolve non-readable mesh '{mesh.name}' (verts={mesh.vertexCount}, subMeshes={mesh.subMeshCount}) from loaded bundles.");
+                    int firstIndexCount = mesh.GetSubMesh(0).indexCount;
+                    var query = new DeferredBundleMeshQuery(
+                        MeshCacheKey: mesh.Pointer.ToInt64(),
+                        MeshName: mesh.name ?? string.Empty,
+                        VertexCount: vertexCount,
+                        SubMeshCount: subMeshCount,
+                        FirstSubMeshIndexCount: firstIndexCount);
+                    result = CapturedMeshSource.Deferred(query);
                 }
             }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning($"[MeshExtractor] Error extracting mesh '{mesh.name}': {ex.GetType().Name}: {ex.Message}");
+            _logger.LogWarning($"[MeshExtractor] Error capturing mesh '{mesh.name}': {ex.GetType().Name}: {ex.Message}");
         }
 
         _staticMeshCache[mesh.Pointer] = result;
