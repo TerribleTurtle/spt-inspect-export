@@ -142,7 +142,7 @@ public sealed record CapturedSceneSnapshot(
 /// Configuration for off-thread snapshot compilation and GLB generation.
 /// </summary>
 public sealed record ExportPipelineOptions(
-    PngCompressionMode CompressionMode = PngCompressionMode.Fast,
+    PngCompressionMode CompressionMode = PngCompressionMode.Compact,
     int MaxDegreeOfParallelism = 0,
     GltfExportOptions? GltfOptions = null)
 {

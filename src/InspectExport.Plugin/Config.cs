@@ -36,8 +36,8 @@ internal static class ExportConfig
         TextureCompression = config.Bind(
             "Export",
             "Texture Compression",
-            PngCompressionMode.Fast,
-            "Lossless PNG compression preset: Fast (quickest background exports) or Compact (smallest .glb files). Both modes are 100% lossless.");
+            PngCompressionMode.Compact,
+            "Lossless PNG compression preset: Compact (smallest .glb files, recommended) or Fast (lowest background CPU time, ~2x larger files). Both modes are 100% lossless.");
     }
 
     internal static string ResolveDefaultExportDirectory()
