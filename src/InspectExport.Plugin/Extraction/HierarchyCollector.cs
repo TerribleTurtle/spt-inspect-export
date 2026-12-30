@@ -298,23 +298,35 @@ internal sealed class HierarchyCollector(
             return true;
         }
 
-        // Skip additive VFX helper meshes (e.g., MuzzleFlashTest quads using Custom/Additive).
+        // Skip non-physical VFX helper meshes (additive muzzle flashes, multi-flares, laser beams,
+        // volumetric light cones, and Unity primitive flashlight/laser Unlit/Color2 glow spheres).
         var mats = renderer.sharedMaterials;
         if (mats is { Length: > 0 })
         {
-            bool allAdditiveVfx = true;
+            var matInfos = new List<(string? MaterialName, string? ShaderName)>(mats.Length);
             for (int i = 0; i < mats.Length; i++)
             {
                 Material? m = mats[i];
-                string? shaderName = m?.shader?.name;
-                if (shaderName is null || !shaderName.Contains("Additive", StringComparison.OrdinalIgnoreCase))
+                matInfos.Add((m?.name, m?.shader?.name));
+            }
+
+            string? meshName = null;
+            SkinnedMeshRenderer? smr = renderer.TryCast<SkinnedMeshRenderer>();
+            if (smr != null && smr.sharedMesh != null)
+            {
+                meshName = smr.sharedMesh.name;
+            }
+            else if (renderer.gameObject != null)
+            {
+                MeshFilter? mf = renderer.gameObject.GetComponent<MeshFilter>();
+                if (mf != null && mf.sharedMesh != null)
                 {
-                    allAdditiveVfx = false;
-                    break;
+                    meshName = mf.sharedMesh.name;
                 }
             }
 
-            if (allAdditiveVfx)
+            string? objectName = renderer.gameObject != null ? renderer.gameObject.name : null;
+            if (SceneHierarchyNormalizer.IsVfxHelperRenderer(meshName, objectName, matInfos))
             {
                 return true;
             }

@@ -57,10 +57,11 @@ public sealed record ExportMaterialDescriptor(
 
 public sealed record GltfExportOptions(
     bool FlattenWrappers = false,
-    bool CenterOrigin = false)
+    bool CenterOrigin = false,
+    bool GroupAttachmentSubParts = false)
 {
-    public static readonly GltfExportOptions Default = new(FlattenWrappers: false, CenterOrigin: false);
-    public static readonly GltfExportOptions BlenderReady = new(FlattenWrappers: true, CenterOrigin: true);
+    public static readonly GltfExportOptions Default = new(FlattenWrappers: false, CenterOrigin: false, GroupAttachmentSubParts: false);
+    public static readonly GltfExportOptions BlenderReady = new(FlattenWrappers: true, CenterOrigin: true, GroupAttachmentSubParts: true);
 }
 
 public sealed record ExportMeshDescriptor(
@@ -105,6 +106,11 @@ public static class GltfExportBuilder
         if (options.FlattenWrappers)
         {
             workingScene = SceneHierarchyNormalizer.FlattenWrappers(workingScene);
+        }
+
+        if (options.GroupAttachmentSubParts)
+        {
+            workingScene = SceneHierarchyNormalizer.GroupAttachmentSubParts(workingScene);
         }
 
         if (options.CenterOrigin)
