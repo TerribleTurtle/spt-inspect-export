@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import array
 import json
 import math
 import struct
@@ -255,17 +256,18 @@ def sample_image_channel_means(image: bpy.types.Image, max_samples: int = 2048) 
     w, h = image.size[0], image.size[1]
     if w <= 0 or h <= 0:
         raise AssertionError(f"Image '{image.name}' has invalid dimensions {w}x{h}")
-    pixels = image.pixels
     total_px = w * h
+    buf = array.array("f", [0.0]) * (total_px * 4)
+    image.pixels.foreach_get(buf)
     step = max(1, total_px // max_samples)
     sr = sg = sb = sa = 0.0
     count = 0
     for idx in range(0, total_px, step):
         base = idx * 4
-        sr += pixels[base]
-        sg += pixels[base + 1]
-        sb += pixels[base + 2]
-        sa += pixels[base + 3]
+        sr += buf[base]
+        sg += buf[base + 1]
+        sb += buf[base + 2]
+        sa += buf[base + 3]
         count += 1
     return (sr / count, sg / count, sb / count, sa / count)
 
@@ -636,9 +638,10 @@ def render_neutral_studio_side_view(min_v: Vector, max_v: Vector, render_out: Pa
     bpy.ops.render.render(write_still=True)
 
     img = bpy.data.images.load(str(out_path))
-    pixels = img.pixels[:]
     w, h = img.size[0], img.size[1]
     total_px = w * h
+    pixels = array.array("f", [0.0]) * (total_px * 4)
+    img.pixels.foreach_get(pixels)
 
     lumas: list[float] = []
     sum_r = sum_g = sum_b = 0.0
