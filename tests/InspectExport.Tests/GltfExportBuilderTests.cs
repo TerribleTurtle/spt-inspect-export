@@ -201,6 +201,33 @@ public sealed class GltfExportBuilderTests
     }
 
     [Fact]
+    public void BuildGlb_BlenderReady_StripsVertexColorsSoBlackVertexColorsDoNotCrushAlbedo()
+    {
+        var geo = new DecodedMeshData(
+            Positions: [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+            Normals: [Vector3.UnitZ, Vector3.UnitZ, Vector3.UnitZ],
+            Uv0: [new(0, 0), new(1, 0), new(0, 1)],
+            Uv1: [new(0.2f, 0.3f), new(0.8f, 0.3f), new(0.2f, 0.9f)],
+            Colors: [new(0, 0, 0, 1), new(0, 0, 0, 1), new(0, 0, 0, 1)],
+            SubMeshes: [new(0, [0, 1, 2])]);
+
+        var extras = new InspectExportNodeExtras("tpl", "itm", "", "", true, "MeshRenderer");
+        var scene = new ExportSceneDescriptor(
+            "howa_type20_black_vcolor",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("reciever_type20", geo), extras),
+            [new ExportMaterialDescriptor("reciever_mat")],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene, GltfExportOptions.BlenderReady);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+        MeshPrimitive prim = Assert.Single(model.LogicalMeshes[0].Primitives);
+        Assert.NotNull(prim.GetVertexAccessor("TEXCOORD_0"));
+        Assert.NotNull(prim.GetVertexAccessor("TEXCOORD_1"));
+        Assert.Null(prim.GetVertexAccessor("COLOR_0"));
+    }
+
+    [Fact]
     public void BuildGlb_WiresKhrMaterialsSpecularTransmissionAndIor()
     {
         var geo = CreateUnitQuadMesh(materialIndex: 0, size: 0.2f);

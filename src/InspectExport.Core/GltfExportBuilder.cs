@@ -58,10 +58,20 @@ public sealed record ExportMaterialDescriptor(
 public sealed record GltfExportOptions(
     bool FlattenWrappers = false,
     bool CenterOrigin = false,
-    bool GroupAttachmentSubParts = false)
+    bool GroupAttachmentSubParts = false,
+    bool StripVertexColors = false)
 {
-    public static readonly GltfExportOptions Default = new(FlattenWrappers: false, CenterOrigin: false, GroupAttachmentSubParts: false);
-    public static readonly GltfExportOptions BlenderReady = new(FlattenWrappers: true, CenterOrigin: true, GroupAttachmentSubParts: true);
+    public static readonly GltfExportOptions Default = new(
+        FlattenWrappers: false,
+        CenterOrigin: false,
+        GroupAttachmentSubParts: false,
+        StripVertexColors: false);
+
+    public static readonly GltfExportOptions BlenderReady = new(
+        FlattenWrappers: true,
+        CenterOrigin: true,
+        GroupAttachmentSubParts: true,
+        StripVertexColors: true);
 }
 
 public sealed record ExportMeshDescriptor(
@@ -136,7 +146,13 @@ public static class GltfExportBuilder
             parent: null,
             forceIdentityTransform: true,
             fallbackExtras: workingScene.RootExtras);
-        AttachNodeAndChildren(sceneBuilder, workingScene.RootNode, rootNodeBuilder, materials, fallbackMaterial);
+        AttachNodeAndChildren(
+            sceneBuilder,
+            workingScene.RootNode,
+            rootNodeBuilder,
+            materials,
+            fallbackMaterial,
+            options.StripVertexColors);
 
         var gltfSettings = SceneBuilderSchema2Settings.Default;
         gltfSettings.AllowArmatureDuplicatedNames = true;
@@ -347,11 +363,12 @@ public static class GltfExportBuilder
         ExportNodeDescriptor descriptor,
         NodeBuilder nodeBuilder,
         MaterialBuilder[] materials,
-        MaterialBuilder fallbackMaterial)
+        MaterialBuilder fallbackMaterial,
+        bool stripVertexColors)
     {
         if (descriptor.Mesh is not null)
         {
-            IMeshBuilder<MaterialBuilder> mesh = BuildMesh(descriptor.Mesh, materials, fallbackMaterial);
+            IMeshBuilder<MaterialBuilder> mesh = BuildMesh(descriptor.Mesh, materials, fallbackMaterial, stripVertexColors);
             sceneBuilder.AddRigidMesh(mesh, nodeBuilder);
         }
         else
@@ -367,18 +384,19 @@ public static class GltfExportBuilder
         foreach (ExportNodeDescriptor childDesc in descriptor.Children)
         {
             NodeBuilder childBuilder = CreateNodeBuilder(childDesc, parent: nodeBuilder, forceIdentityTransform: false);
-            AttachNodeAndChildren(sceneBuilder, childDesc, childBuilder, materials, fallbackMaterial);
+            AttachNodeAndChildren(sceneBuilder, childDesc, childBuilder, materials, fallbackMaterial, stripVertexColors);
         }
     }
 
     private static IMeshBuilder<MaterialBuilder> BuildMesh(
         ExportMeshDescriptor meshDesc,
         MaterialBuilder[] materials,
-        MaterialBuilder fallbackMaterial)
+        MaterialBuilder fallbackMaterial,
+        bool stripVertexColors)
     {
         DecodedMeshData geo = meshDesc.Geometry;
         bool hasUv1 = geo.Uv1 is not null;
-        bool hasColor = geo.Colors is not null;
+        bool hasColor = !stripVertexColors && geo.Colors is not null;
 
         if (hasColor && hasUv1)
         {

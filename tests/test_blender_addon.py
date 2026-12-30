@@ -820,6 +820,60 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
     bpy.context.scene.inspect_export.material_target_scope = "ITEM"
 
 
+def test_strip_vertex_color_multipliers() -> None:
+    """Verifies glTF COLOR_0 Attribute -> Mix Vertex Color nodes on Base Color are cleanly bypassed."""
+    reset_scene()
+    col = bpy.context.scene.collection
+
+    mat = bpy.data.materials.new("howa_type20_receiver_mat")
+    if mat.node_tree is None and hasattr(mat, "use_nodes"):
+        mat.use_nodes = True
+    tree = mat.node_tree
+    assert tree is not None
+    bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+
+    # Reconstruct exact Blender 4.2/5.x glTF importer graph:
+    # BASE COLOR (TEX_IMAGE) -> Mix Vertex Color (MIX RGBA MULTIPLY) + ATTRIBUTE -> Color Factor (MIX RGBA MULTIPLY) -> BSDF
+    tex_node = tree.nodes.new("ShaderNodeTexImage")
+    tex_node.label = "BASE COLOR"
+    attr_node = tree.nodes.new("ShaderNodeAttribute")
+    attr_node.attribute_name = "COLOR_0"
+
+    mix_vcol = tree.nodes.new("ShaderNodeMix")
+    mix_vcol.data_type = "RGBA"
+    mix_vcol.blend_type = "MULTIPLY"
+    mix_vcol.inputs["Factor"].default_value = 1.0
+    vcol_rgba_in = [inp for inp in mix_vcol.inputs if inp.type == "RGBA"]
+    vcol_rgba_out = [out for out in mix_vcol.outputs if out.type == "RGBA"][0]
+
+    mix_factor = tree.nodes.new("ShaderNodeMix")
+    mix_factor.data_type = "RGBA"
+    mix_factor.blend_type = "MULTIPLY"
+    mix_factor.inputs["Factor"].default_value = 1.0
+    factor_rgba_in = [inp for inp in mix_factor.inputs if inp.type == "RGBA"]
+    factor_rgba_out = [out for out in mix_factor.outputs if out.type == "RGBA"][0]
+    factor_rgba_in[1].default_value = (1.0, 1.0, 1.0, 1.0)
+
+    tree.links.new(tex_node.outputs["Color"], vcol_rgba_in[0])
+    tree.links.new(attr_node.outputs["Color"], vcol_rgba_in[1])
+    tree.links.new(vcol_rgba_out, factor_rgba_in[0])
+    tree.links.new(factor_rgba_out, bsdf.inputs["Base Color"])
+
+    mesh_obj = _create_box_mesh_object("reciever_type20_howa", size=0.1, loc=Vector((0.0, 0.0, 0.0)), mat=mat)
+    col.objects.link(mesh_obj)
+
+    removed = importer.strip_vertex_color_multipliers([mesh_obj])
+    assert removed == 1, f"Expected 1 stripped vertex-color multiply chain, got {removed}"
+    assert not any(n.type == "ATTRIBUTE" for n in tree.nodes), "Orphaned ATTRIBUTE node must be removed"
+    assert bsdf.inputs["Base Color"].is_linked
+    assert bsdf.inputs["Base Color"].links[0].from_node == mix_factor
+    assert factor_rgba_in[0].is_linked
+    assert factor_rgba_in[0].links[0].from_node == tex_node, "BASE COLOR must feed directly into Color Factor"
+
+    # Idempotent second run must be a no-op
+    assert importer.strip_vertex_color_multipliers([mesh_obj]) == 0
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -837,6 +891,7 @@ def main() -> int:
                 ("wave_2_3_visibility_toggles", lambda: test_wave_2_3_visibility_toggles(g3_glb)),
                 ("wave_2_4_studio_idempotency_and_analytical_framing", lambda: test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb)),
                 ("wave_2_4_reversible_material_helpers", lambda: test_wave_2_4_reversible_material_helpers(g3_glb)),
+                ("strip_vertex_color_multipliers", lambda: test_strip_vertex_color_multipliers()),
             ]
             for name, fn in tests:
                 fn()
