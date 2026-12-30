@@ -108,17 +108,13 @@ Open Edit -> Preferences -> Add-ons -> Inspect Export (or click the gear icon in
 
 ## Building from Source
 
-Core unit tests run on any machine with the .NET 10 SDK (no local SPT install required). Building the client plugin requires setting `SPT_PATH` to your local SPT 5.0 root folder (or using an untracked `InspectExport.Plugin.csproj.user` file).
+The full solution (plugin, core library, and unit tests) builds and tests on any clean clone with the .NET 10 SDK alone. Setting `SPT_PATH` (or an untracked `InspectExport.Plugin.csproj.user` file) is only needed for the optional `-t:DeployToSpt` target.
 
 ```powershell
-# Core unit tests
-dotnet test tests/InspectExport.Tests/InspectExport.Tests.csproj
+# Run full build, unit tests, and deterministic dual packaging (dist/*.zip)
+./release.ps1 -PackageOnly
 
-# Release plugin build and archive (dist/InspectExport-0.1.0-spt5.0.zip)
-$env:SPT_PATH = "<path-to-spt-5.0-root>"
-dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:PackRelease
-
-# Validate and package Blender extension (dist/inspect_export-0.1.0.zip)
+# Or validate and package the Blender extension directly with Blender CLI
 blender --command extension validate blender/inspect_export
 blender --command extension build --source-dir blender/inspect_export --output-dir dist
 ```
