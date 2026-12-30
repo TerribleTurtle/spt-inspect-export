@@ -1,0 +1,248 @@
+"""Typed readers and live hierarchy helpers for InspectExport glTF extras (schemaVersion: 1)."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Mapping
+
+import bpy
+from mathutils import Vector
+
+SUPPORTED_SCHEMA_VERSION = 1
+
+_BLENDER_DUP_SUFFIX_RE = re.compile(r"\.\d{3,}$")
+
+
+def strip_blender_dup_suffix(name: str) -> str:
+    """Strips Blender's automatic .001 / .002 duplicate suffix from an object or material name."""
+    if not name:
+        return ""
+    return _BLENDER_DUP_SUFFIX_RE.sub("", name)
+
+
+def get_inspect_export_extras(id_block: bpy.types.ID | bpy.types.Object | None) -> Mapping[str, object] | None:
+    """Returns the validated schemaVersion=1 inspectExport IDPropertyGroup mapping, or None."""
+    if id_block is None or "inspectExport" not in id_block:
+        return None
+
+    prop = id_block["inspectExport"]
+    if not hasattr(prop, "get") or not hasattr(prop, "keys"):
+        return None
+
+    schema_version = prop.get("schemaVersion")
+    if schema_version != SUPPORTED_SCHEMA_VERSION:
+        return None
+
+    return prop
+
+
+def get_extra_str(extras: Mapping[str, object] | None, key: str, default: str = "") -> str:
+    if extras is None:
+        return default
+    value = extras.get(key)
+    return value if isinstance(value, str) else default
+
+
+def get_extra_bool(extras: Mapping[str, object] | None, key: str, default: bool = False) -> bool:
+    if extras is None:
+        return default
+    value = extras.get(key)
+    if isinstance(value, (bool, int)):
+        return bool(value)
+    return default
+
+
+def get_material_shader_name(mat: bpy.types.Material | None) -> str:
+    """Reads the original EFT/Unity shaderName from mat['inspectExport'], or empty string."""
+    extras = get_inspect_export_extras(mat)
+    return get_extra_str(extras, "shaderName")
+
+
+def is_mod_socket(obj: bpy.types.Object) -> bool:
+    """True when obj represents a mod_* attachment socket (by cleaned name or extras.slotId)."""
+    clean_name = strip_blender_dup_suffix(obj.name).lower()
+    if clean_name.startswith("mod_"):
+        return True
+
+    extras = get_inspect_export_extras(obj)
+    slot_id = get_extra_str(extras, "slotId").strip().lower()
+    return bool(slot_id) and slot_id != "root"
+
+
+def is_item_root_candidate(obj: bpy.types.Object) -> bool:
+    """True when obj carries non-socket root inspectExport metadata."""
+    if is_mod_socket(obj):
+        return False
+
+    extras = get_inspect_export_extras(obj)
+    if extras is None:
+        return False
+
+    slot_id = get_extra_str(extras, "slotId").strip().lower()
+    return slot_id in ("", "root")
+
+
+def resolve_item_root(obj: bpy.types.Object | None) -> bpy.types.Object | None:
+    """Resolves the owning item root by walking ancestors upward from obj.
+
+    Never reads bpy.context.scene['inspectExport'], so multi-item scenes stay isolated.
+    """
+    best_root: bpy.types.Object | None = None
+    highest_with_extras: bpy.types.Object | None = None
+    visited: set[int] = set()
+
+    cur = obj
+    while cur is not None:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+
+        if is_item_root_candidate(cur):
+            best_root = cur
+        if get_inspect_export_extras(cur) is not None:
+            highest_with_extras = cur
+
+        cur = cur.parent
+
+    return best_root if best_root is not None else highest_with_extras
+
+
+def resolve_active_item_root(context: bpy.types.Context | None) -> bpy.types.Object | None:
+    """Resolves the InspectExport item root for the active object (or single selected fallback)."""
+    if context is None:
+        return None
+
+    active = getattr(context, "active_object", None)
+    if active is None and getattr(context, "view_layer", None) is not None:
+        active = context.view_layer.objects.active
+
+    root = resolve_item_root(active)
+    if root is not None:
+        return root
+
+    selected = getattr(context, "selected_objects", None) or ()
+    for candidate in selected:
+        root = resolve_item_root(candidate)
+        if root is not None:
+            return root
+
+    return None
+
+
+def iter_subtree(root: bpy.types.Object) -> Iterator[bpy.types.Object]:
+    """Deterministic pre-order traversal of root and all descendants."""
+    stack: list[bpy.types.Object] = [root]
+    visited: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        ptr = current.as_pointer()
+        if ptr in visited:
+            continue
+        visited.add(ptr)
+        yield current
+
+        children = sorted(current.children, key=lambda child: child.name)
+        for child in reversed(children):
+            stack.append(child)
+
+
+def iter_item_sockets(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Returns all mod_* socket descendants under root in deterministic pre-order."""
+    return [obj for obj in iter_subtree(root) if obj != root and is_mod_socket(obj)]
+
+
+def compute_live_slot_path(socket_obj: bpy.types.Object, root: bpy.types.Object) -> str:
+    """Computes live root/mod_a/mod_b path from current Blender hierarchy."""
+    segments: list[str] = []
+    visited: set[int] = set()
+    cur: bpy.types.Object | None = socket_obj
+
+    while cur is not None:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+
+        if cur == root:
+            break
+        if is_mod_socket(cur):
+            segments.append(strip_blender_dup_suffix(cur.name))
+        cur = cur.parent
+
+    segments.reverse()
+    if not segments:
+        return "root"
+    return "root/" + "/".join(segments)
+
+
+def is_socket_occupied_live(socket_obj: bpy.types.Object) -> bool:
+    """Live hierarchy occupancy check (ignores stale import-time extras['occupied'])."""
+    if socket_obj.type == "MESH":
+        return True
+
+    for child in socket_obj.children:
+        if not is_mod_socket(child):
+            return True
+
+    for desc in iter_subtree(socket_obj):
+        if desc != socket_obj and desc.type == "MESH":
+            return True
+
+    return False
+
+
+def get_socket_direct_occupants(socket_obj: bpy.types.Object) -> list[bpy.types.Object]:
+    """Returns direct non-socket children mounted inside socket_obj."""
+    return [
+        child
+        for child in sorted(socket_obj.children, key=lambda o: o.name)
+        if not is_mod_socket(child)
+    ]
+
+
+def format_socket_display_name(socket_obj: bpy.types.Object) -> str:
+    return strip_blender_dup_suffix(socket_obj.name)
+
+
+def compute_object_world_aabb(obj: bpy.types.Object) -> tuple[Vector, Vector] | None:
+    """Returns (min_corner, max_corner) in world space for a non-empty MESH object."""
+    if obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
+        return None
+
+    min_v = Vector((float("inf"), float("inf"), float("inf")))
+    max_v = Vector((float("-inf"), float("-inf"), float("-inf")))
+    mw = obj.matrix_world
+    for corner in obj.bound_box:
+        world_pt = mw @ Vector(corner)
+        min_v.x = min(min_v.x, world_pt.x)
+        min_v.y = min(min_v.y, world_pt.y)
+        min_v.z = min(min_v.z, world_pt.z)
+        max_v.x = max(max_v.x, world_pt.x)
+        max_v.y = max(max_v.y, world_pt.y)
+        max_v.z = max(max_v.z, world_pt.z)
+
+    return (min_v, max_v)
+
+
+def compute_subtree_world_aabb(root: bpy.types.Object) -> tuple[Vector, Vector] | None:
+    """Returns combined world-space (min_v, max_v) across all non-empty MESH descendants."""
+    min_v = Vector((float("inf"), float("inf"), float("inf")))
+    max_v = Vector((float("-inf"), float("-inf"), float("-inf")))
+    found = False
+
+    for obj in iter_subtree(root):
+        bounds = compute_object_world_aabb(obj)
+        if bounds is None:
+            continue
+        o_min, o_max = bounds
+        min_v.x = min(min_v.x, o_min.x)
+        min_v.y = min(min_v.y, o_min.y)
+        min_v.z = min(min_v.z, o_min.z)
+        max_v.x = max(max_v.x, o_max.x)
+        max_v.y = max(max_v.y, o_max.y)
+        max_v.z = max(max_v.z, o_max.z)
+        found = True
+
+    return (min_v, max_v) if found else None
