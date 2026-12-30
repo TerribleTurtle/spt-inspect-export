@@ -158,9 +158,9 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
         grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         categories = (
             ("BASE_INTERNALS", "Internals"),
+            ("ATTACHMENTS", "Attachments"),
             ("GLASS", "Glass"),
             ("RETICLES", "Reticles"),
-            ("EMPTY_SOCKETS", "Empty Slots"),
         )
         for cat_id, label in categories:
             objs = inspection.get_cached_category_objects(active_root, cat_id)
@@ -224,10 +224,8 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
 
         if state.material_target_scope == "PART":
             if part_target is not None:
-                shared_count = lookdev.count_parts_sharing_materials(active_root, part_target)
-                suffix = f" ({shared_count} parts share mat)" if shared_count > 1 else ""
                 mat_box.label(
-                    text=f"{metadata.strip_blender_dup_suffix(part_target.name)}{suffix}",
+                    text=f"Part: {metadata.strip_blender_dup_suffix(part_target.name)}",
                     icon="MESH_DATA",
                 )
             else:

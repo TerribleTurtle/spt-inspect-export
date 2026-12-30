@@ -415,10 +415,16 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=True)
     col = g3_root.users_collection[0]
 
-    # Add synthetic base weapon body + smaller base internal + reticle + DepthZwrite glass mesh
+    # Add realistic G3-like root receiver housing (smaller than a long bolt_carrier rod!) + internals + reticle + DepthZwrite glass
     weapon_mat = next(m for m in bpy.data.materials if metadata.strip_blender_dup_suffix(m.name) == "g3_mat")
-    primary_body = _create_box_mesh_object("g3_receiver_body", size=0.40, loc=Vector((0.0, 0.0, 0.0)), mat=weapon_mat)
-    bolt_carrier = _create_box_mesh_object("g3_bolt_carrier", size=0.08, loc=Vector((0.0, 0.05, 0.02)), mat=weapon_mat)
+    primary_body = _create_box_mesh_object("weapon_hk_g3_LOD0", size=0.20, loc=Vector((0.0, 0.0, 0.0)), mat=weapon_mat)
+    bolt_carrier_parent = bpy.data.objects.new("weapon_bolt_carrier", None)
+    col.objects.link(bolt_carrier_parent)
+    bolt_carrier_parent.parent = g3_root
+    # Deliberately LARGER diagonal than primary_body (like real HK G3 bolt carrier rod vs SEF lower!)
+    bolt_carrier = _create_box_mesh_object("weapon_hk_g3_bolt_carrier_LOD0", size=0.45, loc=Vector((0.0, 0.05, 0.02)), mat=weapon_mat)
+    col.objects.link(bolt_carrier)
+    bolt_carrier.parent = bolt_carrier_parent
 
     reticle_mat = bpy.data.materials.new("test_reticle_mat")
     reticle_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Custom/OpticSight", "renderQueue": 3000}
@@ -428,18 +434,26 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     dzw_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Transparent/DepthZwriteDithered", "renderQueue": 3000}
     dzw_obj = _create_box_mesh_object("mag_window_clear", size=0.04, loc=Vector((0.0, -0.1, -0.05)), mat=dzw_mat)
 
-    for obj in (primary_body, bolt_carrier, reticle_obj, dzw_obj):
+    for obj in (primary_body, reticle_obj, dzw_obj):
         col.objects.link(obj)
         obj.parent = g3_root
     bpy.context.view_layer.update()
 
-    # 1. Base Internals: hides bolt_carrier (and smaller root meshes) while keeping primary_body visible
+    # 1. Base Internals: hides bolt_carrier EVEN THOUGH it is longer than primary_body, keeping primary_body visible
     base_internals = inspection.find_base_internals(g3_root)
     assert bolt_carrier in base_internals and primary_body not in base_internals
     vis, _ = inspection.set_category_visibility(g3_root, "BASE_INTERNALS", action="HIDE")
     assert vis is False
     assert bolt_carrier.hide_viewport is True
     assert primary_body.hide_viewport is False
+
+    # 1b. Attachments: hides mounted mod_* meshes while leaving primary_body visible
+    att_meshes = inspection.find_attachment_meshes(g3_root)
+    assert len(att_meshes) >= 3 and primary_body not in att_meshes
+    vis, _ = inspection.set_category_visibility(g3_root, "ATTACHMENTS", action="HIDE")
+    assert vis is False and all(o.hide_viewport for o in att_meshes)
+    assert primary_body.hide_viewport is False
+    inspection.set_category_visibility(g3_root, "ATTACHMENTS", action="SHOW")
 
     # 2. Glass / Lenses: hides Custom/OpticGlass (sight_rear_g3_drum) and DepthZwrite (mag_window_clear)
     glass_objs = inspection.find_glass_objects(g3_root)
@@ -462,7 +476,7 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     assert vis is False and all(o.hide_viewport for o in empty_socks)
 
     # Verify cached category lookup matches uncached results exactly
-    for cat_id in ("BASE_INTERNALS", "GLASS", "RETICLES", "EMPTY_SOCKETS"):
+    for cat_id in ("BASE_INTERNALS", "ATTACHMENTS", "GLASS", "RETICLES", "EMPTY_SOCKETS"):
         assert inspection.get_cached_category_objects(g3_root, cat_id) == inspection.get_category_objects(g3_root, cat_id)
 
     # Show all meshes restores mesh visibility cleanly
@@ -715,6 +729,29 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
     )
     assert lookdev.reset_item_materials(g3_root) == 2
     assert lookdev.PROP_ORIG_MAT not in dzw_mat
+    # Verify Selected Part scope isolates SHARED materials onto per-object clones so sibling parts stay untouched!
+    rec_mesh = next(o for o in metadata.iter_subtree(g3_root) if metadata.strip_blender_dup_suffix(o.name) == "reciever_g3_upper")
+    mag_mesh = next(o for o in metadata.iter_subtree(g3_root) if metadata.strip_blender_dup_suffix(o.name) == "mod_magazine")
+    assert rec_mesh.material_slots[0].material == mag_mesh.material_slots[0].material == weapon_mat
+
+    bpy.context.scene.inspect_export.material_target_scope = "PART"
+    metadata.select_only_object(bpy.context, rec_mesh)
+    bpy.context.scene.inspect_export.weapon_roughness_mult = 0.45
+    assert rec_mesh.material_slots[0].material != mag_mesh.material_slots[0].material, (
+        "Selected Part tweak on a shared material must isolate onto a per-object clone"
+    )
+    assert mag_mesh.material_slots[0].material == weapon_mat
+    assert lookdev.PROP_ORIG_MAT not in weapon_mat, "Sibling shared material must remain untouched"
+    assert abs(bpy.context.scene.inspect_export.weapon_roughness_mult - 0.45) < 1e-6
+
+    # Reset All Materials must restore original shared material link and prune the clone
+    assert lookdev.has_modified_materials(g3_root) is True
+    lookdev.reset_item_materials(g3_root)
+    assert rec_mesh.material_slots[0].material == weapon_mat
+    assert rec_mesh.material_slots[0].link == "DATA"
+    assert lookdev.PROP_ORIG_PART_MATS not in rec_mesh
+    assert not lookdev.has_modified_materials(g3_root)
+
     bpy.context.scene.inspect_export.material_target_scope = "ITEM"
 
 

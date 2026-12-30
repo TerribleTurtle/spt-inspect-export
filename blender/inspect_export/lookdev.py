@@ -19,6 +19,8 @@ STUDIO_VIEW_DIR = Vector((0.72, -1.0, 0.34)).normalized()
 PROP_STUDIO_ROLE = "ie_studio_role"
 PROP_ORIG_MAT = "ie_orig_mat"
 PROP_HELPER_TAG = "ie_mat_helper"
+PROP_ORIG_PART_MATS = "ie_orig_part_mats"
+PROP_PART_MAT_CLONE = "ie_part_mat_clone"
 
 PROP_ITEM_ROUGHNESS_MULT = "ie_mat_roughness_mult"
 PROP_ITEM_DETAIL_SHARPNESS = "ie_mat_detail_sharpness"
@@ -448,10 +450,11 @@ def collect_item_materials(
     part_only: bpy.types.Object | None = None,
 ) -> list[bpy.types.Material]:
     """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
-    if part_only is not None and part_only.type == "MESH" and part_only.data is not None:
+    if part_only is not None and part_only.type == "MESH":
         seen_part: set[int] = set()
         part_mats: list[bpy.types.Material] = []
-        for mat in part_only.data.materials:
+        for slot in part_only.material_slots:
+            mat = slot.material
             if mat is None:
                 continue
             ptr = mat.as_pointer()
@@ -465,9 +468,10 @@ def collect_item_materials(
     seen: set[int] = set()
     mats: list[bpy.types.Material] = []
     for obj in metadata.iter_subtree(root):
-        if obj.type != "MESH" or obj.data is None:
+        if obj.type != "MESH":
             continue
-        for mat in obj.data.materials:
+        for slot in obj.material_slots:
+            mat = slot.material
             if mat is None:
                 continue
             ptr = mat.as_pointer()
@@ -475,6 +479,103 @@ def collect_item_materials(
                 seen.add(ptr)
                 mats.append(mat)
     return mats
+
+
+def _is_material_shared_with_other_objects(mat: bpy.types.Material, part: bpy.types.Object) -> bool:
+    mat_ptr = mat.as_pointer()
+    part_ptr = part.as_pointer()
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or obj.as_pointer() == part_ptr:
+            continue
+        if any(slot.material is not None and slot.material.as_pointer() == mat_ptr for slot in obj.material_slots):
+            return True
+    return False
+
+
+def _ensure_isolated_part_materials(part: bpy.types.Object | None, *, is_glass: bool) -> None:
+    """Clones shared materials onto per-object slots so Selected Part tweaks never mutate sibling parts."""
+    if part is None or part.type != "MESH":
+        return
+
+    orig_map: dict[str, dict[str, str]] = {}
+    if PROP_ORIG_PART_MATS in part and isinstance(part[PROP_ORIG_PART_MATS], str):
+        parsed = json.loads(part[PROP_ORIG_PART_MATS])
+        if isinstance(parsed, dict):
+            orig_map = parsed
+
+    changed = False
+    for idx, slot in enumerate(part.material_slots):
+        mat = slot.material
+        if mat is None:
+            continue
+        matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
+        if not matches:
+            continue
+        if mat.get(PROP_PART_MAT_CLONE) == part.name:
+            continue
+        if not _is_material_shared_with_other_objects(mat, part):
+            continue
+
+        key = str(idx)
+        if key not in orig_map:
+            orig_map[key] = {"mat": mat.name, "link": str(slot.link)}
+
+        cloned = mat.copy()
+        cloned.name = f"{metadata.strip_blender_dup_suffix(mat.name)}__{metadata.strip_blender_dup_suffix(part.name)}"
+        cloned[PROP_PART_MAT_CLONE] = part.name
+        slot.link = "OBJECT"
+        slot.material = cloned
+        changed = True
+
+    if changed:
+        part[PROP_ORIG_PART_MATS] = json.dumps(orig_map)
+
+
+def _restore_part_isolated_materials(part: bpy.types.Object, *, only_unmodified_clones: bool) -> int:
+    """Restores per-object isolated material clones back to their original shared material slots."""
+    if PROP_ORIG_PART_MATS not in part or not isinstance(part[PROP_ORIG_PART_MATS], str):
+        return 0
+
+    orig_map = json.loads(part[PROP_ORIG_PART_MATS])
+    if not isinstance(orig_map, dict):
+        del part[PROP_ORIG_PART_MATS]
+        return 0
+
+    restored = 0
+    remaining: dict[str, dict[str, str]] = {}
+    clones_to_prune: list[bpy.types.Material] = []
+
+    for idx_str, info in orig_map.items():
+        if not isinstance(info, dict):
+            continue
+        idx = int(idx_str)
+        if not (0 <= idx < len(part.material_slots)):
+            continue
+        slot = part.material_slots[idx]
+        cur_mat = slot.material
+        if only_unmodified_clones and cur_mat is not None and any(k in cur_mat for k in _ALL_MAT_SLIDER_KEYS):
+            remaining[idx_str] = info
+            continue
+
+        orig_mat = bpy.data.materials.get(str(info.get("mat", "")))
+        orig_link = str(info.get("link", "DATA"))
+        if cur_mat is not None and cur_mat.get(PROP_PART_MAT_CLONE) == part.name:
+            clones_to_prune.append(cur_mat)
+        slot.link = orig_link if orig_link in ("DATA", "OBJECT") else "DATA"
+        if orig_mat is not None:
+            slot.material = orig_mat
+        restored += 1
+
+    if remaining:
+        part[PROP_ORIG_PART_MATS] = json.dumps(remaining)
+    else:
+        del part[PROP_ORIG_PART_MATS]
+
+    for clone_mat in clones_to_prune:
+        if clone_mat.users == 0:
+            bpy.data.materials.remove(clone_mat)
+
+    return restored
 
 
 def resolve_material_scope_target(
@@ -631,6 +732,7 @@ def apply_weapon_roughness(
 ) -> int:
     if root is None:
         return 0
+    _ensure_isolated_part_materials(part_only, is_glass=False)
     clamped = max(0.1, min(3.0, float(multiplier)))
     updated = 0
     for mat in collect_item_materials(root, part_only=part_only):
@@ -657,6 +759,7 @@ def apply_detail_sharpness(
     """Reversibly scales Normal Map Strength on weapon materials to sharpen or soften surface detail."""
     if root is None:
         return 0
+    _ensure_isolated_part_materials(part_only, is_glass=False)
     clamped = max(0.0, min(2.5, float(strength_mult)))
     updated = 0
     for mat in collect_item_materials(root, part_only=part_only):
@@ -684,6 +787,7 @@ def apply_glass_transmission(
 ) -> int:
     if root is None:
         return 0
+    _ensure_isolated_part_materials(part_only, is_glass=True)
     clamped = max(0.0, min(1.0, float(transmission)))
     updated = 0
     for mat in collect_item_materials(root, part_only=part_only):
@@ -709,6 +813,7 @@ def apply_glass_opacity(
 ) -> int:
     if root is None:
         return 0
+    _ensure_isolated_part_materials(part_only, is_glass=True)
     clamped = max(0.0, min(1.0, float(opacity)))
     updated = 0
     for mat in collect_item_materials(root, part_only=part_only):
@@ -748,24 +853,12 @@ def get_scope_material_slider(
     return default
 
 
-def count_parts_sharing_materials(root: bpy.types.Object, part: bpy.types.Object) -> int:
-    """Returns how many mesh objects in root share at least one material with part."""
-    part_ptrs = {m.as_pointer() for m in collect_item_materials(root, part_only=part)}
-    if not part_ptrs:
-        return 0
-    count = 0
-    for obj in metadata.iter_subtree(root):
-        if obj.type != "MESH" or obj.data is None:
-            continue
-        if any(m is not None and m.as_pointer() in part_ptrs for m in obj.data.materials):
-            count += 1
-    return count
-
-
 def has_modified_materials(root: bpy.types.Object | None) -> bool:
     """True if any material assigned to root currently carries reversible lookdev edits."""
     if root is None:
         return False
+    if any(PROP_ORIG_PART_MATS in obj for obj in metadata.iter_subtree(root)):
+        return True
     return any(PROP_ORIG_MAT in mat for mat in collect_item_materials(root))
 
 
@@ -856,15 +949,22 @@ def reset_single_material_property(
         if not any(k in mat for k in _ALL_MAT_SLIDER_KEYS):
             del mat[PROP_ORIG_MAT]
 
+    if part_only is not None:
+        _restore_part_isolated_materials(part_only, only_unmodified_clones=True)
+
     return restored
 
 
 def reset_item_materials(root: bpy.types.Object | None) -> int:
-    """Deletes all tagged helper nodes and restores exact original socket links & defaults."""
+    """Restores isolated per-part clones, deletes helper math nodes, and restores original links & defaults."""
     if root is None:
         return 0
 
     restored = 0
+    for obj in metadata.iter_subtree(root):
+        if PROP_ORIG_PART_MATS in obj:
+            restored += _restore_part_isolated_materials(obj, only_unmodified_clones=False)
+
     for mat in collect_item_materials(root):
         if PROP_ORIG_MAT not in mat:
             continue

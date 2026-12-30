@@ -13,6 +13,22 @@ PROP_EXPLODE_VEC = "ie_explode_vec"
 EXPLODE_EPS = 1e-6
 
 _BOUNDS_TIE_TOL = 1e-4
+_INTERNAL_NAME_KEYWORDS = (
+    "internal",
+    "bolt",
+    "trigger",
+    "hammer",
+    "selector",
+    "ejector",
+    "firing_pin",
+    "fire_pin",
+    "spring",
+    "chamber",
+    "piston",
+    "carrier",
+    "catch",
+    "latch",
+)
 _FALLBACK_AXES = (
     Vector((0.0, 0.0, 1.0)),
     Vector((0.0, -1.0, 0.0)),
@@ -46,15 +62,61 @@ def _measure_mesh_priority(obj: bpy.types.Object) -> tuple[float, int]:
     return (diag, vert_count)
 
 
-def _is_better_primary(candidate: tuple[float, int], best: tuple[float, int]) -> bool:
-    diff = candidate[0] - best[0]
+def _has_internal_keyword(text: str) -> bool:
+    lower = text.lower()
+    return any(kw in lower for kw in _INTERNAL_NAME_KEYWORDS)
+
+
+def _is_internal_named(obj: bpy.types.Object, root: bpy.types.Object) -> bool:
+    """True if obj, any intermediate container up to root, or any assigned material indicates an internal part."""
+    cur: bpy.types.Object | None = obj
+    visited: set[int] = set()
+    while cur is not None and cur != root:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+        if _has_internal_keyword(metadata.strip_blender_dup_suffix(cur.name)):
+            return True
+        cur = cur.parent
+
+    for mat in _assigned_materials(obj):
+        if _has_internal_keyword(metadata.strip_blender_dup_suffix(mat.name)):
+            return True
+    return False
+
+
+def _measure_primary_body_priority(obj: bpy.types.Object, root: bpy.types.Object) -> tuple[int, float, int]:
+    """Ranks root-level base meshes so the real receiver housing beats longer internal rods (e.g. G3 bolt carrier)."""
+    diag, vert_count = _measure_mesh_priority(obj)
+    is_internal = _is_internal_named(obj, root)
+    is_direct = obj == root or obj.parent == root
+    clean_root = metadata.strip_blender_dup_suffix(root.name).lower()
+    clean_obj = metadata.strip_blender_dup_suffix(obj.name).lower()
+    matches_root = len(clean_root) >= 4 and clean_obj.startswith(clean_root)
+
+    if not is_internal and matches_root and is_direct:
+        tier = 3
+    elif not is_internal and is_direct:
+        tier = 2
+    elif not is_internal:
+        tier = 1
+    else:
+        tier = 0
+    return (tier, diag, vert_count)
+
+
+def _is_better_primary_body(candidate: tuple[int, float, int], best: tuple[int, float, int]) -> bool:
+    if candidate[0] != best[0]:
+        return candidate[0] > best[0]
+    diff = candidate[1] - best[1]
     if abs(diff) > _BOUNDS_TIE_TOL:
         return diff > 0.0
-    return candidate[1] > best[1]
+    return candidate[2] > best[2]
 
 
 def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
-    """Returns root-level non-socket mesh objects excluding the single largest primary root body."""
+    """Returns root-level non-socket internal meshes excluding the primary root body housing."""
     base_meshes: list[bpy.types.Object] = []
     stack: list[bpy.types.Object] = [root]
     visited: set[int] = set()
@@ -80,14 +142,29 @@ def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
         return []
 
     primary_idx = 0
-    best_metric = _measure_mesh_priority(base_meshes[0])
+    best_metric = _measure_primary_body_priority(base_meshes[0], root)
     for idx in range(1, len(base_meshes)):
-        metric = _measure_mesh_priority(base_meshes[idx])
-        if _is_better_primary(metric, best_metric):
+        metric = _measure_primary_body_priority(base_meshes[idx], root)
+        if _is_better_primary_body(metric, best_metric):
             best_metric = metric
             primary_idx = idx
 
     return [obj for idx, obj in enumerate(base_meshes) if idx != primary_idx]
+
+
+def find_attachment_meshes(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Returns all MESH objects mounted inside any mod_* socket under root."""
+    result: list[bpy.types.Object] = []
+    seen: set[int] = set()
+    for sock in metadata.iter_item_sockets(root):
+        for obj in metadata.iter_subtree(sock):
+            if obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
+                continue
+            ptr = obj.as_pointer()
+            if ptr not in seen:
+                seen.add(ptr)
+                result.append(obj)
+    return result
 
 
 def find_glass_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
@@ -154,6 +231,7 @@ def get_cached_category_objects(root: bpy.types.Object, category: str) -> list[b
             _CATEGORY_NAME_CACHE.clear()
         entry = {
             "BASE_INTERNALS": tuple(o.name for o in find_base_internals(root)),
+            "ATTACHMENTS": tuple(o.name for o in find_attachment_meshes(root)),
             "GLASS": tuple(o.name for o in find_glass_objects(root)),
             "RETICLES": tuple(o.name for o in find_reticle_objects(root)),
             "EMPTY_SOCKETS": tuple(o.name for o in find_empty_socket_objects(root)),
@@ -177,6 +255,8 @@ def get_cached_category_objects(root: bpy.types.Object, category: str) -> list[b
 def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
     if category == "BASE_INTERNALS":
         return find_base_internals(root)
+    if category == "ATTACHMENTS":
+        return find_attachment_meshes(root)
     if category == "GLASS":
         return find_glass_objects(root)
     if category == "RETICLES":
@@ -431,7 +511,8 @@ class INSPECTEXPORT_OT_toggle_visibility(bpy.types.Operator):
     category: EnumProperty(
         name="Category",
         items=(
-            ("BASE_INTERNALS", "Base Internals", "Secondary root-level non-socket meshes"),
+            ("BASE_INTERNALS", "Internals", "Base weapon internal parts (bolt, carrier, trigger group, hammer)"),
+            ("ATTACHMENTS", "Attachments", "Mounted mod_* attachment meshes"),
             ("GLASS", "Glass/Lenses", "Optic glass, DepthZwrite, and back-lens meshes"),
             ("RETICLES", "Reticles", "OpticSight and Collimator reticle meshes"),
             ("EMPTY_SOCKETS", "Empty Sockets", "Unoccupied EMPTY mod_* sockets"),
