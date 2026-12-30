@@ -65,7 +65,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 | `General / Export Directory` | `Downloads\InspectExport` | Output folder for exported `.glb` files. |
 | `Export / Include Empty Sockets` | `true` | Preserve unoccupied `mod_*` sockets as empty nodes for Blender snapping. |
 | `Export / Overwrite Existing` | `false` | Overwrite `<ItemName>.glb` instead of appending a timestamp to each export. |
-| `Export / Texture Compression` | `Fast` | Lossless PNG preset: `Fast` (quickest background exports) or `Compact` (smallest `.glb` files). Both are 100% lossless. |
+| `Export / Texture Compression` | `Compact` | Lossless PNG preset: `Compact` (smallest `.glb` files, recommended) or `Fast` (lowest background CPU time, ~2x larger files). Both are 100% lossless. |
 
 ### Blender Extension Preferences
 
