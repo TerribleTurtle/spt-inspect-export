@@ -22,7 +22,7 @@ if str(BLENDER_PARENT) not in sys.path:
     sys.path.insert(0, str(BLENDER_PARENT))
 
 import inspect_export  # noqa: E402
-from inspect_export import importer, metadata, sockets  # noqa: E402
+from inspect_export import importer, inspection, metadata, sockets  # noqa: E402
 
 
 def bootstrap_glb_fixtures(temp_dir: Path) -> tuple[Path, Path]:
@@ -257,6 +257,169 @@ def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> 
     assert sight_mesh.parent is None
 
 
+def _create_box_mesh_object(name: str, size: float, loc: Vector, mat: bpy.types.Material | None = None) -> bpy.types.Object:
+    mesh = bpy.data.meshes.new(f"{name}_mesh")
+    half = size * 0.5
+    verts = [
+        (-half, -half, -half),
+        (half, -half, -half),
+        (half, half, -half),
+        (-half, half, -half),
+        (-half, -half, half),
+        (half, -half, half),
+        (half, half, half),
+        (-half, half, half),
+    ]
+    faces = [
+        (0, 1, 2, 3),
+        (4, 5, 6, 7),
+        (0, 1, 5, 4),
+        (2, 3, 7, 6),
+        (1, 2, 6, 5),
+        (0, 3, 7, 4),
+    ]
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    if mat is not None:
+        mesh.materials.append(mat)
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = loc
+    return obj
+
+
+def test_wave_2_3_exploded_view_and_blend_reload(temp_dir: Path, g3_glb: Path) -> None:
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    bpy.context.view_layer.update()
+
+    # Record exact rest world matrices for every object in the weapon hierarchy
+    rest_worlds = {obj.name: obj.matrix_world.copy() for obj in metadata.iter_subtree(g3_root)}
+    sight_mesh = next(
+        obj for obj in metadata.iter_subtree(g3_root)
+        if metadata.strip_blender_dup_suffix(obj.name) == "sight_rear_g3_drum"
+    )
+    sight_parent = sight_mesh.parent
+    assert sight_parent is not None and metadata.is_mod_socket(sight_parent)
+    # Verify rotated parent precondition (non-identity rotation matrix on mod_sight_rear)
+    rot_diff = max(abs(sight_parent.matrix_world.to_3x3()[r][c] - (1.0 if r == c else 0.0)) for r in range(3) for c in range(3))
+    assert rot_diff > 0.05, "Expected rotated mod_sight_rear parent to exercise parent-local vector transform"
+
+    # Explode via scene UI proxy property to 0.5 -> 1.0
+    bpy.context.view_layer.objects.active = g3_root
+    bpy.context.scene.inspect_export.explode_factor = 0.5
+    assert abs(bpy.context.scene.inspect_export.explode_factor - 0.5) < 1e-6
+    assert abs(float(g3_root[inspection.PROP_EXPLODE_FACTOR]) - 0.5) < 1e-6
+    assert inspection.PROP_REST_LOC in sight_mesh and inspection.PROP_EXPLODE_VEC in sight_mesh
+
+    pos_half = sight_mesh.matrix_world.translation.copy()
+    disp_half = pos_half - rest_worlds[sight_mesh.name].translation
+    assert disp_half.length > 0.02, f"Expected noticeable world displacement at 0.5, got {disp_half.length}"
+
+    bpy.context.scene.inspect_export.explode_factor = 1.0
+    pos_full = sight_mesh.matrix_world.translation.copy()
+    disp_full = pos_full - rest_worlds[sight_mesh.name].translation
+    # Linear scaling in world space despite rotated mod_reciever -> mod_sight_rear chain
+    assert (disp_full - disp_half * 2.0).length < 1e-5, (
+        f"Expected exact linear world displacement across rotated parents: full={disp_full}, 2*half={disp_half * 2.0}"
+    )
+
+    # Persist exploded state to .blend, reload, and verify exact reset to rest pose
+    g3_root_name = g3_root.name
+    sight_mesh_name = sight_mesh.name
+    blend_path = temp_dir / "exploded_roundtrip.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
+    bpy.ops.wm.open_mainfile(filepath=str(blend_path))
+
+    reloaded_root = bpy.data.objects[g3_root_name]
+    assert abs(inspection.get_item_explode_factor(reloaded_root) - 1.0) < 1e-6
+    inspection.reset_item_explode(reloaded_root, context=bpy.context)
+    assert abs(inspection.get_item_explode_factor(reloaded_root)) < 1e-6
+
+    for obj in metadata.iter_subtree(reloaded_root):
+        assert inspection.PROP_REST_LOC not in obj, f"Stale ie_rest_loc left on {obj.name}"
+        assert inspection.PROP_EXPLODE_VEC not in obj, f"Stale ie_explode_vec left on {obj.name}"
+        assert_matrices_close(
+            f"restored {obj.name} analytical world after .blend reload",
+            rest_worlds[obj.name],
+            metadata.compute_world_matrix(obj),
+            tol=1e-6,
+        )
+        if not obj.hide_viewport:
+            assert_matrices_close(
+                f"restored {obj.name} matrix_world after .blend reload",
+                rest_worlds[obj.name],
+                obj.matrix_world,
+                tol=1e-6,
+            )
+
+    # Detach while exploded must auto-reset explode before detaching so world pose is rest pose
+    bpy.context.view_layer.objects.active = reloaded_root
+    inspection.set_item_explode_factor(bpy.context, reloaded_root, 0.8)
+    reloaded_sight = bpy.data.objects[sight_mesh_name]
+    detached, _ = sockets.detach_attachment(bpy.context, reloaded_sight)
+    assert detached == reloaded_sight
+    assert abs(inspection.get_item_explode_factor(reloaded_root)) < 1e-6
+    assert_matrices_close("detached sight after explode auto-reset", rest_worlds[sight_mesh_name], reloaded_sight.matrix_world, tol=1e-5)
+
+
+def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=True)
+    col = g3_root.users_collection[0]
+
+    # Add synthetic base weapon body + smaller base internal + reticle + DepthZwrite glass mesh
+    weapon_mat = next(m for m in bpy.data.materials if metadata.strip_blender_dup_suffix(m.name) == "g3_mat")
+    primary_body = _create_box_mesh_object("g3_receiver_body", size=0.40, loc=Vector((0.0, 0.0, 0.0)), mat=weapon_mat)
+    bolt_carrier = _create_box_mesh_object("g3_bolt_carrier", size=0.08, loc=Vector((0.0, 0.05, 0.02)), mat=weapon_mat)
+
+    reticle_mat = bpy.data.materials.new("test_reticle_mat")
+    reticle_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Custom/OpticSight", "renderQueue": 3000}
+    reticle_obj = _create_box_mesh_object("optic_reticle_quad", size=0.02, loc=Vector((0.0, 0.1, 0.1)), mat=reticle_mat)
+
+    dzw_mat = bpy.data.materials.new("test_dzw_mag_mat")
+    dzw_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Transparent/DepthZwriteDithered", "renderQueue": 3000}
+    dzw_obj = _create_box_mesh_object("mag_window_clear", size=0.04, loc=Vector((0.0, -0.1, -0.05)), mat=dzw_mat)
+
+    for obj in (primary_body, bolt_carrier, reticle_obj, dzw_obj):
+        col.objects.link(obj)
+        obj.parent = g3_root
+    bpy.context.view_layer.update()
+
+    # 1. Base Internals: hides bolt_carrier (and smaller root meshes) while keeping primary_body visible
+    base_internals = inspection.find_base_internals(g3_root)
+    assert bolt_carrier in base_internals and primary_body not in base_internals
+    vis, _ = inspection.set_category_visibility(g3_root, "BASE_INTERNALS", action="HIDE")
+    assert vis is False
+    assert bolt_carrier.hide_viewport is True
+    assert primary_body.hide_viewport is False
+
+    # 2. Glass / Lenses: hides Custom/OpticGlass (sight_rear_g3_drum) and DepthZwrite (mag_window_clear)
+    glass_objs = inspection.find_glass_objects(g3_root)
+    assert dzw_obj in glass_objs
+    assert any(metadata.strip_blender_dup_suffix(o.name) == "sight_rear_g3_drum" for o in glass_objs)
+    vis, _ = inspection.set_category_visibility(g3_root, "GLASS", action="HIDE")
+    assert vis is False and all(o.hide_viewport for o in glass_objs)
+
+    # 3. Reticles: hides OpticSight reticle mesh only
+    reticles = inspection.find_reticle_objects(g3_root)
+    assert reticles == [reticle_obj]
+    vis, _ = inspection.set_category_visibility(g3_root, "RETICLES", action="HIDE")
+    assert vis is False and reticle_obj.hide_viewport is True
+
+    # 4. Empty Sockets: hides unoccupied EMPTY mod_aim_camera, leaves occupied mod_reciever visible
+    empty_socks = inspection.find_empty_socket_objects(g3_root)
+    assert any(metadata.strip_blender_dup_suffix(o.name) == "mod_aim_camera" for o in empty_socks)
+    assert all(metadata.strip_blender_dup_suffix(o.name) != "mod_reciever" for o in empty_socks)
+    vis, _ = inspection.set_category_visibility(g3_root, "EMPTY_SOCKETS", action="HIDE")
+    assert vis is False and all(o.hide_viewport for o in empty_socks)
+
+    # Show all meshes restores mesh visibility cleanly
+    inspection.show_all_meshes(g3_root)
+    assert bolt_carrier.hide_viewport is False
+    assert dzw_obj.hide_viewport is False
+    assert reticle_obj.hide_viewport is False
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -269,6 +432,8 @@ def main() -> int:
                 ("wave_2_1_metadata_and_folder_scan", lambda: test_wave_2_1_metadata_and_folder_scan(temp_dir, ak_glb, g3_glb)),
                 ("wave_2_1_import_collection_and_socket_styling", lambda: test_wave_2_1_import_collection_and_socket_styling(ak_glb, g3_glb)),
                 ("wave_2_2_socket_browser_detach_and_snap", lambda: test_wave_2_2_socket_browser_detach_and_snap(ak_glb, g3_glb)),
+                ("wave_2_3_exploded_view_and_blend_reload", lambda: test_wave_2_3_exploded_view_and_blend_reload(temp_dir, g3_glb)),
+                ("wave_2_3_visibility_toggles", lambda: test_wave_2_3_visibility_toggles(g3_glb)),
             ]
             for name, fn in tests:
                 fn()

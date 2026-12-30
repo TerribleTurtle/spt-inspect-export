@@ -2,31 +2,14 @@
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty
-from mathutils import Matrix, Vector
+from mathutils import Matrix
 
-from . import importer, metadata
-
-PROP_EXPLODE_FACTOR = "ie_explode_factor"
-PROP_REST_LOC = "ie_rest_loc"
-PROP_EXPLODE_VEC = "ie_explode_vec"
+from . import importer, inspection, metadata
 
 
 def _reset_explode_state(root: bpy.types.Object | None) -> None:
     """Resets any active non-destructive explode offsets on root before hierarchy mutations."""
-    if root is None:
-        return
-
-    for obj in metadata.iter_subtree(root):
-        if PROP_REST_LOC in obj:
-            raw_loc = obj[PROP_REST_LOC]
-            if len(raw_loc) == 3:
-                obj.location = Vector((float(raw_loc[0]), float(raw_loc[1]), float(raw_loc[2])))
-            del obj[PROP_REST_LOC]
-        if PROP_EXPLODE_VEC in obj:
-            del obj[PROP_EXPLODE_VEC]
-
-    if PROP_EXPLODE_FACTOR in root:
-        root[PROP_EXPLODE_FACTOR] = 0.0
+    inspection.reset_item_explode(root)
 
 
 def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None = None) -> int:
@@ -151,7 +134,7 @@ def _clone_mesh_socket_safely(
     socket_obj: bpy.types.Object,
 ) -> bpy.types.Object:
     """Duplicates a MESH-typed mod_* socket as a standalone non-socket object, leaving the socket intact."""
-    saved_world = socket_obj.matrix_world.copy()
+    saved_world = metadata.compute_world_matrix(socket_obj)
     clone = socket_obj.copy()
     clone.data = socket_obj.data
 
@@ -225,7 +208,7 @@ def detach_attachment(
     _reset_explode_state(root)
     context.view_layer.update()
 
-    saved_world = attachment.matrix_world.copy()
+    saved_world = metadata.compute_world_matrix(attachment)
     attachment.parent = None
     attachment.matrix_parent_inverse = Matrix.Identity(4)
     attachment.matrix_world = saved_world
@@ -314,7 +297,7 @@ def snap_attachment_to_socket(
             and not is_ancestor_or_self(existing_occupants[0], prev_socket)
         )
         for occ in existing_occupants:
-            saved_occ_world = occ.matrix_world.copy()
+            saved_occ_world = metadata.compute_world_matrix(occ)
             if can_swap_into_prev and prev_socket is not None:
                 occ.parent = prev_socket
                 occ.matrix_parent_inverse = Matrix.Identity(4)

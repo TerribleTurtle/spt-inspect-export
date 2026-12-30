@@ -2,7 +2,7 @@
 
 import bpy
 
-from . import metadata
+from . import inspection, metadata
 
 
 class INSPECTEXPORT_UL_export_files(bpy.types.UIList):
@@ -145,9 +145,56 @@ class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
         box.operator("inspect_export.snap_attachment", icon="SNAP_ON")
 
 
+class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
+    bl_idname = "VIEW3D_PT_inspect_export_inspect"
+    bl_label = "Explode & Visibility"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Inspect Export"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        state = context.scene.inspect_export
+        active_root = metadata.resolve_active_item_root(context)
+
+        if active_root is None:
+            layout.label(text="Select an InspectExport item", icon="INFO")
+            return
+
+        box = layout.box()
+        box.label(text="Exploded View", icon="MOD_EXPLODE")
+        row = box.row(align=True)
+        row.prop(state, "explode_factor", slider=True)
+        row.operator("inspect_export.reset_explode", text="", icon="LOOP_BACK")
+
+        vis_box = layout.box()
+        vis_box.label(text="Part Visibility", icon="HIDE_OFF")
+        categories = (
+            ("BASE_INTERNALS", "Base Internals"),
+            ("GLASS", "Glass / Lenses"),
+            ("RETICLES", "Reticles"),
+            ("EMPTY_SOCKETS", "Empty Sockets"),
+        )
+        for cat_id, label in categories:
+            objs = inspection.get_category_objects(active_root, cat_id)
+            hidden = inspection.is_category_hidden(active_root, cat_id)
+            icon = "HIDE_ON" if hidden else "HIDE_OFF"
+            op = vis_box.operator(
+                "inspect_export.toggle_visibility",
+                text=f"{label} ({len(objs)})",
+                icon=icon,
+                depress=hidden,
+            )
+            op.category = cat_id
+            op.action = "TOGGLE"
+
+        vis_box.operator("inspect_export.show_all_meshes", icon="RESTRICT_VIEW_OFF")
+
+
 CLASSES = (
     INSPECTEXPORT_UL_export_files,
     INSPECTEXPORT_UL_sockets,
     VIEW3D_PT_inspect_export_import,
     VIEW3D_PT_inspect_export_sockets,
+    VIEW3D_PT_inspect_export_inspect,
 )

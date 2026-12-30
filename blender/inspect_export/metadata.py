@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator, Mapping
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 SUPPORTED_SCHEMA_VERSION = 1
 
@@ -206,6 +206,29 @@ def format_socket_display_name(socket_obj: bpy.types.Object) -> str:
     return strip_blender_dup_suffix(socket_obj.name)
 
 
+def compute_world_matrix(obj: bpy.types.Object) -> Matrix:
+    """Computes exact world matrix from local basis + parent_inverse, immune to hide_viewport culling."""
+    chain: list[bpy.types.Object] = []
+    visited: set[int] = set()
+    cur: bpy.types.Object | None = obj
+
+    while cur is not None:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+        chain.append(cur)
+        cur = cur.parent
+
+    world = Matrix.Identity(4)
+    for node in reversed(chain):
+        if node.parent is not None:
+            world = world @ node.matrix_parent_inverse @ node.matrix_basis
+        else:
+            world = world @ node.matrix_basis
+    return world
+
+
 def compute_object_world_aabb(obj: bpy.types.Object) -> tuple[Vector, Vector] | None:
     """Returns (min_corner, max_corner) in world space for a non-empty MESH object."""
     if obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
@@ -213,7 +236,7 @@ def compute_object_world_aabb(obj: bpy.types.Object) -> tuple[Vector, Vector] | 
 
     min_v = Vector((float("inf"), float("inf"), float("inf")))
     max_v = Vector((float("-inf"), float("-inf"), float("-inf")))
-    mw = obj.matrix_world
+    mw = compute_world_matrix(obj)
     for corner in obj.bound_box:
         world_pt = mw @ Vector(corner)
         min_v.x = min(min_v.x, world_pt.x)

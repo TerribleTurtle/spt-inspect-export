@@ -1,0 +1,425 @@
+"""Non-destructive per-item exploded view and deterministic part visibility toggles."""
+
+import bpy
+from bpy.props import EnumProperty
+from mathutils import Vector
+
+from . import metadata
+
+PROP_EXPLODE_FACTOR = "ie_explode_factor"
+PROP_REST_LOC = "ie_rest_loc"
+PROP_EXPLODE_VEC = "ie_explode_vec"
+EXPLODE_EPS = 1e-6
+
+_BOUNDS_TIE_TOL = 1e-4
+_FALLBACK_AXES = (
+    Vector((0.0, 0.0, 1.0)),
+    Vector((0.0, -1.0, 0.0)),
+    Vector((1.0, 0.0, 0.0)),
+    Vector((0.0, 1.0, 0.0)),
+    Vector((-1.0, 0.0, 0.0)),
+    Vector((0.0, 0.0, -1.0)),
+)
+
+
+def is_glass_shader(shader_name: str) -> bool:
+    lower = shader_name.lower()
+    return ("glass" in lower) or ("depthzwrite" in lower) or ("backlens" in lower)
+
+
+def is_reticle_shader(shader_name: str) -> bool:
+    lower = shader_name.lower()
+    return ("opticsight" in lower) or ("collimator" in lower)
+
+
+def _assigned_materials(obj: bpy.types.Object) -> list[bpy.types.Material]:
+    if obj.type != "MESH" or obj.data is None:
+        return []
+    return [mat for mat in obj.data.materials if mat is not None]
+
+
+def _measure_mesh_priority(obj: bpy.types.Object) -> tuple[float, int]:
+    bounds = metadata.compute_object_world_aabb(obj)
+    diag = (bounds[1] - bounds[0]).length if bounds is not None else 0.0
+    vert_count = len(obj.data.vertices) if (obj.type == "MESH" and obj.data is not None) else 0
+    return (diag, vert_count)
+
+
+def _is_better_primary(candidate: tuple[float, int], best: tuple[float, int]) -> bool:
+    diff = candidate[0] - best[0]
+    if abs(diff) > _BOUNDS_TIE_TOL:
+        return diff > 0.0
+    return candidate[1] > best[1]
+
+
+def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Returns root-level non-socket mesh objects excluding the single largest primary root body."""
+    base_meshes: list[bpy.types.Object] = []
+    stack: list[bpy.types.Object] = [root]
+    visited: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        ptr = current.as_pointer()
+        if ptr in visited:
+            continue
+        visited.add(ptr)
+
+        if current != root and metadata.is_mod_socket(current):
+            continue
+
+        if current.type == "MESH" and current.data is not None and len(current.data.vertices) > 0:
+            base_meshes.append(current)
+
+        for child in reversed(sorted(current.children, key=lambda o: o.name)):
+            if not metadata.is_mod_socket(child):
+                stack.append(child)
+
+    if len(base_meshes) <= 1:
+        return []
+
+    primary_idx = 0
+    best_metric = _measure_mesh_priority(base_meshes[0])
+    for idx in range(1, len(base_meshes)):
+        metric = _measure_mesh_priority(base_meshes[idx])
+        if _is_better_primary(metric, best_metric):
+            best_metric = metric
+            primary_idx = idx
+
+    return [obj for idx, obj in enumerate(base_meshes) if idx != primary_idx]
+
+
+def find_glass_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Mesh objects whose assigned materials all match Glass / DepthZwrite / BackLens."""
+    result: list[bpy.types.Object] = []
+    for obj in metadata.iter_subtree(root):
+        mats = _assigned_materials(obj)
+        if mats and all(is_glass_shader(metadata.get_material_shader_name(m)) for m in mats):
+            result.append(obj)
+    return result
+
+
+def find_reticle_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Mesh objects whose assigned materials all match OpticSight / Collimator."""
+    result: list[bpy.types.Object] = []
+    for obj in metadata.iter_subtree(root):
+        mats = _assigned_materials(obj)
+        if mats and all(is_reticle_shader(metadata.get_material_shader_name(m)) for m in mats):
+            result.append(obj)
+    return result
+
+
+def find_empty_socket_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Unoccupied EMPTY mod_* socket nodes under root."""
+    return [
+        sock
+        for sock in metadata.iter_item_sockets(root)
+        if sock.type == "EMPTY" and not metadata.is_socket_occupied_live(sock)
+    ]
+
+
+def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
+    if category == "BASE_INTERNALS":
+        return find_base_internals(root)
+    if category == "GLASS":
+        return find_glass_objects(root)
+    if category == "RETICLES":
+        return find_reticle_objects(root)
+    if category == "EMPTY_SOCKETS":
+        return find_empty_socket_objects(root)
+    raise ValueError(f"Unknown visibility category: {category!r}")
+
+
+def is_category_hidden(root: bpy.types.Object, category: str) -> bool:
+    objs = get_category_objects(root, category)
+    return bool(objs) and all(obj.hide_viewport for obj in objs)
+
+
+def set_category_visibility(
+    root: bpy.types.Object,
+    category: str,
+    action: str = "TOGGLE",
+) -> tuple[bool, int]:
+    """Shows, hides, or toggles a deterministic part visibility category.
+
+    Returns (new_visible_state, affected_count).
+    """
+    objs = get_category_objects(root, category)
+    if not objs:
+        return (True, 0)
+
+    if action == "SHOW":
+        target_visible = True
+    elif action == "HIDE":
+        target_visible = False
+    else:
+        any_hidden = any(obj.hide_viewport for obj in objs)
+        target_visible = any_hidden
+
+    for obj in objs:
+        obj.hide_viewport = not target_visible
+        if category != "EMPTY_SOCKETS":
+            obj.hide_render = not target_visible
+
+    return (target_visible, len(objs))
+
+
+def show_all_meshes(root: bpy.types.Object) -> int:
+    """Restores viewport and render visibility on all MESH objects under root."""
+    count = 0
+    for obj in metadata.iter_subtree(root):
+        if obj.type == "MESH":
+            obj.hide_viewport = False
+            obj.hide_render = False
+            count += 1
+    return count
+
+
+def _count_socket_depth(obj: bpy.types.Object, root: bpy.types.Object) -> int:
+    depth = 0
+    cur = obj.parent
+    visited: set[int] = set()
+    while cur is not None and cur != root:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+        if metadata.is_mod_socket(cur):
+            depth += 1
+        cur = cur.parent
+    return depth
+
+
+def _collect_explodable_targets(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """Collects attachments and base internals that participate in exploded views."""
+    targets: list[bpy.types.Object] = []
+    seen: set[int] = set()
+
+    def _add(obj: bpy.types.Object) -> None:
+        if obj == root:
+            return
+        ptr = obj.as_pointer()
+        if ptr not in seen:
+            seen.add(ptr)
+            targets.append(obj)
+
+    for internal_obj in find_base_internals(root):
+        _add(internal_obj)
+
+    for sock in metadata.iter_item_sockets(root):
+        occupants = metadata.get_socket_direct_occupants(sock)
+        if occupants:
+            for occ in occupants:
+                _add(occ)
+        elif sock.type == "MESH":
+            _add(sock)
+
+    return targets
+
+
+def _compute_part_world_center(obj: bpy.types.Object) -> Vector:
+    bounds = metadata.compute_subtree_world_aabb(obj)
+    if bounds is not None:
+        return (bounds[0] + bounds[1]) * 0.5
+    return metadata.compute_world_matrix(obj).translation.copy()
+
+
+def _snapshot_explode_vectors_at_rest(root: bpy.types.Object, targets: list[bpy.types.Object]) -> None:
+    """Snapshots rest local location and parent-local outward explode vectors before displacement."""
+    if not targets:
+        return
+
+    item_bounds = metadata.compute_subtree_world_aabb(root)
+    if item_bounds is not None:
+        item_center = (item_bounds[0] + item_bounds[1]) * 0.5
+        item_diag = (item_bounds[1] - item_bounds[0]).length
+    else:
+        item_center = metadata.compute_world_matrix(root).translation.copy()
+        item_diag = 0.5
+
+    base_dist = min(max(item_diag * 0.35, 0.12), 0.45)
+
+    # Compute all snapshots while all objects are still at rest so parent transforms are exact
+    snapshots: list[tuple[bpy.types.Object, list[float], list[float]]] = []
+    for idx, obj in enumerate(targets):
+        if PROP_REST_LOC in obj and PROP_EXPLODE_VEC in obj:
+            continue
+
+        part_center = _compute_part_world_center(obj)
+        world_delta = part_center - item_center
+        if world_delta.length > 1e-5:
+            world_dir = world_delta.normalized()
+        else:
+            world_dir = _FALLBACK_AXES[idx % len(_FALLBACK_AXES)].copy()
+
+        depth = _count_socket_depth(obj, root)
+        world_vec = world_dir * (base_dist * (1.0 + 0.15 * depth))
+
+        if obj.parent is not None:
+            parent_to_world = metadata.compute_world_matrix(obj.parent) @ obj.matrix_parent_inverse
+            rot_scale = parent_to_world.to_3x3()
+            if abs(rot_scale.determinant()) > 1e-12:
+                local_vec = parent_to_world.inverted().to_3x3() @ world_vec
+            else:
+                local_vec = world_vec.copy()
+        else:
+            local_vec = world_vec.copy()
+
+        rest_loc = [float(obj.location.x), float(obj.location.y), float(obj.location.z)]
+        explode_vec = [float(local_vec.x), float(local_vec.y), float(local_vec.z)]
+        snapshots.append((obj, rest_loc, explode_vec))
+
+    for obj, rest_loc, explode_vec in snapshots:
+        obj[PROP_REST_LOC] = rest_loc
+        obj[PROP_EXPLODE_VEC] = explode_vec
+
+
+def get_item_explode_factor(root: bpy.types.Object | None) -> float:
+    if root is None or PROP_EXPLODE_FACTOR not in root:
+        return 0.0
+    try:
+        return max(0.0, min(1.0, float(root[PROP_EXPLODE_FACTOR])))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def reset_item_explode(root: bpy.types.Object | None, context: bpy.types.Context | None = None) -> int:
+    """Restores all snapshotted rest locations under root and deletes explode custom properties."""
+    if root is None:
+        return 0
+
+    restored = 0
+    for obj in metadata.iter_subtree(root):
+        if PROP_REST_LOC in obj:
+            raw_loc = obj[PROP_REST_LOC]
+            if len(raw_loc) == 3:
+                obj.location = Vector((float(raw_loc[0]), float(raw_loc[1]), float(raw_loc[2])))
+                restored += 1
+            del obj[PROP_REST_LOC]
+        if PROP_EXPLODE_VEC in obj:
+            del obj[PROP_EXPLODE_VEC]
+
+    root[PROP_EXPLODE_FACTOR] = 0.0
+    if context is not None and getattr(context, "view_layer", None) is not None:
+        context.view_layer.update()
+    return restored
+
+
+def set_item_explode_factor(
+    context: bpy.types.Context | None,
+    root: bpy.types.Object | None,
+    factor: float,
+) -> float:
+    """Applies a non-destructive exploded view factor (0.0..1.0) on root."""
+    if root is None:
+        return 0.0
+
+    clamped = max(0.0, min(1.0, float(factor)))
+    if clamped <= EXPLODE_EPS:
+        reset_item_explode(root, context=context)
+        return 0.0
+
+    if context is not None and getattr(context, "view_layer", None) is not None:
+        context.view_layer.update()
+
+    targets = _collect_explodable_targets(root)
+    _snapshot_explode_vectors_at_rest(root, targets)
+
+    for obj in metadata.iter_subtree(root):
+        if PROP_REST_LOC not in obj or PROP_EXPLODE_VEC not in obj:
+            continue
+        raw_rest = obj[PROP_REST_LOC]
+        raw_vec = obj[PROP_EXPLODE_VEC]
+        if len(raw_rest) != 3 or len(raw_vec) != 3:
+            continue
+        rest = Vector((float(raw_rest[0]), float(raw_rest[1]), float(raw_rest[2])))
+        vec = Vector((float(raw_vec[0]), float(raw_vec[1]), float(raw_vec[2])))
+        obj.location = rest + vec * clamped
+
+    root[PROP_EXPLODE_FACTOR] = clamped
+    if context is not None and getattr(context, "view_layer", None) is not None:
+        context.view_layer.update()
+    return clamped
+
+
+class INSPECTEXPORT_OT_reset_explode(bpy.types.Operator):
+    bl_idname = "inspect_export.reset_explode"
+    bl_label = "Reset Explode"
+    bl_description = "Restore all exploded parts to their exact rest transforms and clear snapshots"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            self.report({"WARNING"}, "Select an InspectExport item first")
+            return {"CANCELLED"}
+
+        restored = reset_item_explode(root, context=context)
+        self.report({"INFO"}, f"Reset explode on {metadata.strip_blender_dup_suffix(root.name)} ({restored} part(s))")
+        return {"FINISHED"}
+
+
+class INSPECTEXPORT_OT_toggle_visibility(bpy.types.Operator):
+    bl_idname = "inspect_export.toggle_visibility"
+    bl_label = "Toggle Part Visibility"
+    bl_description = "Toggle viewport visibility for a category of weapon/item parts"
+    bl_options = {"REGISTER", "UNDO"}
+
+    category: EnumProperty(
+        name="Category",
+        items=(
+            ("BASE_INTERNALS", "Base Internals", "Secondary root-level non-socket meshes"),
+            ("GLASS", "Glass/Lenses", "Optic glass, DepthZwrite, and back-lens meshes"),
+            ("RETICLES", "Reticles", "OpticSight and Collimator reticle meshes"),
+            ("EMPTY_SOCKETS", "Empty Sockets", "Unoccupied EMPTY mod_* sockets"),
+        ),
+        default="BASE_INTERNALS",
+    )
+    action: EnumProperty(
+        name="Action",
+        items=(
+            ("TOGGLE", "Toggle", "Toggle category visibility"),
+            ("SHOW", "Show", "Show category"),
+            ("HIDE", "Hide", "Hide category"),
+        ),
+        default="TOGGLE",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            self.report({"WARNING"}, "Select an InspectExport item first")
+            return {"CANCELLED"}
+
+        visible, count = set_category_visibility(root, self.category, action=self.action)
+        if count == 0:
+            self.report({"INFO"}, f"No matching objects for {self.category.replace('_', ' ').title()}")
+            return {"FINISHED"}
+
+        state_word = "Shown" if visible else "Hidden"
+        self.report({"INFO"}, f"{state_word} {count} object(s) in {self.category.replace('_', ' ').title()}")
+        return {"FINISHED"}
+
+
+class INSPECTEXPORT_OT_show_all_meshes(bpy.types.Operator):
+    bl_idname = "inspect_export.show_all_meshes"
+    bl_label = "Show All Meshes"
+    bl_description = "Unhide every mesh object on the active InspectExport item"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            self.report({"WARNING"}, "Select an InspectExport item first")
+            return {"CANCELLED"}
+
+        count = show_all_meshes(root)
+        self.report({"INFO"}, f"Unhid {count} mesh object(s)")
+        return {"FINISHED"}
+
+
+CLASSES = (
+    INSPECTEXPORT_OT_reset_explode,
+    INSPECTEXPORT_OT_toggle_visibility,
+    INSPECTEXPORT_OT_show_all_meshes,
+)

@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
-from . import importer, sockets, ui
+from . import importer, inspection, metadata, sockets, ui
 
 ADDON_ID = __package__ or "inspect_export"
 
@@ -30,6 +30,17 @@ class InspectExportSocketItem(bpy.types.PropertyGroup):
     socket_type: StringProperty(name="Type", default="EMPTY")
 
 
+def _get_active_explode_factor(_self: bpy.types.PropertyGroup) -> float:
+    root = metadata.resolve_active_item_root(bpy.context)
+    return inspection.get_item_explode_factor(root)
+
+
+def _set_active_explode_factor(_self: bpy.types.PropertyGroup, value: float) -> None:
+    root = metadata.resolve_active_item_root(bpy.context)
+    if root is not None:
+        inspection.set_item_explode_factor(bpy.context, root, value)
+
+
 class InspectExportSceneState(bpy.types.PropertyGroup):
     export_files: CollectionProperty(type=InspectExportFileItem)
     export_file_index: IntProperty(name="Export Index", default=0, min=0)
@@ -45,6 +56,16 @@ class InspectExportSceneState(bpy.types.PropertyGroup):
         name="Swap Existing",
         description="Swap or detach an existing attachment occupying the target socket",
         default=False,
+    )
+    explode_factor: FloatProperty(
+        name="Explode",
+        description="Non-destructively offset attachments and base internals outward from rest pose",
+        min=0.0,
+        max=1.0,
+        default=0.0,
+        subtype="FACTOR",
+        get=_get_active_explode_factor,
+        set=_set_active_explode_factor,
     )
 
 
@@ -105,7 +126,7 @@ _CORE_CLASSES = (
 
 
 def _all_classes() -> tuple[type, ...]:
-    return _CORE_CLASSES + importer.CLASSES + sockets.CLASSES + ui.CLASSES
+    return _CORE_CLASSES + importer.CLASSES + sockets.CLASSES + inspection.CLASSES + ui.CLASSES
 
 
 def register() -> None:
