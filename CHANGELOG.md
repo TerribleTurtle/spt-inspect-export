@@ -4,6 +4,19 @@ All notable changes to Inspect Export are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-30
+
+Replaces the blocking export freeze with a non-blocking background pipeline and parallel texture encoding, cutting heavy weapon stalls from 5-10 seconds down to a brief ~0.3-0.6s hitch with 100% lossless Blender parity.
+
+### SPT 5.0 Client Mod
+- Split export into a short Unity main-thread snapshot pass and a background worker pass for `.bundle` parsing, parallel PNG encoding, `.glb` assembly, and atomic file writes, allowing you to close the Inspect window immediately after clicking `EXPORT`.
+- Added thread-safe main-thread toast dispatch (`MainThreadDispatcher`), a re-entry lock to prevent overlapping exports, and per-export scratch `Texture2D` reuse during GPU readback.
+- Optimized PNG encoding with single-stream scanline packing and parallel workers across CPU cores, cutting total export times 4x-5x while keeping output pixel-for-pixel identical.
+- Added an `F12` Configuration Manager setting (`Export / Texture Compression`) with `Compact` (default, smallest `.glb` files) and `Fast` (lowest background CPU time) lossless presets.
+
+### Companion Blender Extension (4.2+ / 5.3+)
+- Bumped extension version to `0.2.0` to stay aligned with the SPT client mod package (fully compatible with all `0.1.x` and `0.2.0` `.glb` exports).
+
 ## [0.1.1] - 2026-12-30
 
 Fixes blacked-out textures on weapons whose game meshes include black vertex colors (such as the Howa Type 20).
