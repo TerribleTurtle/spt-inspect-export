@@ -484,6 +484,33 @@ def test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb: Path) -> Non
     assert len(bpy.data.objects) == obj_count_1, "Second setup_studio call created duplicate objects"
     assert sorted(o.name for o in studio_col_2.objects) == studio_objs_1
 
+    # Verify cyclorama backdrop is rotated to face the camera cleanly (local +Y aligns with camera forward XY)
+    backdrop = lookdev._find_studio_object("backdrop")
+    assert backdrop is not None
+    backdrop_wall_dir = (backdrop.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    cam_forward_xy = Vector((-lookdev.STUDIO_VIEW_DIR.x, -lookdev.STUDIO_VIEW_DIR.y, 0.0)).normalized()
+    assert backdrop_wall_dir.dot(cam_forward_xy) > 0.999, (
+        f"Backdrop wall must align with camera forward XY: wall={backdrop_wall_dir}, cam={cam_forward_xy}"
+    )
+
+    # Verify 4K Cycles and 1080p EEVEE render presets
+    summary_4k = lookdev.apply_render_preset(bpy.context, "SHOWCASE_4K")
+    assert "4K Cycles" in summary_4k
+    assert bpy.context.scene.render.engine == "CYCLES"
+    assert bpy.context.scene.render.resolution_x == 3840
+    assert bpy.context.scene.render.resolution_y == 2160
+    assert bpy.context.scene.cycles.samples == 128
+    assert bpy.context.scene.cycles.use_adaptive_sampling is True
+    assert bpy.context.scene.cycles.use_denoising is True
+    assert abs(bpy.context.scene.cycles.filter_width - 1.0) < 1e-6
+    assert bpy.context.scene.view_settings.view_transform == "AgX"
+
+    summary_fast = lookdev.apply_render_preset(bpy.context, "FAST_PREVIEW")
+    assert "1080p EEVEE" in summary_fast
+    assert bpy.context.scene.render.engine == "BLENDER_EEVEE"
+    assert bpy.context.scene.render.resolution_x == 1920
+    assert bpy.context.scene.render.resolution_y == 1080
+
     # Verify all 8 world AABB corners project cleanly inside camera frustum NDC [-1, 1] x [-1, 1]
     cam = bpy.context.scene.camera
     assert cam is not None and cam.type == "CAMERA"

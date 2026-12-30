@@ -4,6 +4,7 @@ import json
 import math
 
 import bpy
+from bpy.props import EnumProperty
 from mathutils import Vector
 
 from . import inspection, metadata
@@ -12,6 +13,8 @@ STUDIO_COLLECTION_NAME = "InspectExport_Studio"
 STUDIO_BACKDROP_MESH_NAME = "InspectExport_Backdrop_Mesh"
 STUDIO_BACKDROP_MAT_NAME = "InspectExport_Backdrop_Mat"
 STUDIO_WORLD_NAME = "InspectExport_Studio_World"
+
+STUDIO_VIEW_DIR = Vector((0.72, -1.0, 0.34)).normalized()
 
 PROP_STUDIO_ROLE = "ie_studio_role"
 PROP_ORIG_MAT = "ie_orig_mat"
@@ -117,13 +120,13 @@ def _get_or_create_backdrop_material() -> bpy.types.Material:
 
 
 def _build_cyclorama_mesh(mesh: bpy.types.Mesh) -> None:
-    """Builds a unit-scale studio floor + smooth curved backdrop riser along +Y."""
-    half_w = 1.0
-    front_y = -1.0
-    curve_start_y = 0.35
-    curve_radius = 0.65
-    top_z = 1.4
-    segments = 6
+    """Builds a wide unit-scale studio floor + smooth curved backdrop riser along +Y."""
+    half_w = 2.6
+    front_y = -2.2
+    curve_start_y = 0.45
+    curve_radius = 0.85
+    top_z = 2.6
+    segments = 8
 
     profile_yz: list[tuple[float, float]] = [(front_y, 0.0), (curve_start_y, 0.0)]
     for i in range(1, segments + 1):
@@ -165,6 +168,8 @@ def _upsert_backdrop(
         _build_cyclorama_mesh(mesh)
         obj = bpy.data.objects.new(name="InspectExport_Backdrop", object_data=mesh)
         obj[PROP_STUDIO_ROLE] = "backdrop"
+    elif isinstance(obj.data, bpy.types.Mesh):
+        _build_cyclorama_mesh(obj.data)
 
     mat = _get_or_create_backdrop_material()
     if obj.data.materials:
@@ -172,9 +177,14 @@ def _upsert_backdrop(
     else:
         obj.data.materials.append(mat)
 
+    # Rotate local +Y curved riser to sit squarely behind the subject along camera forward XY
+    look_x = -STUDIO_VIEW_DIR.x
+    look_y = -STUDIO_VIEW_DIR.y
+    backdrop_yaw = math.atan2(-look_x, look_y)
+
     scale = max(radius * 4.5, 1.5)
     obj.location = Vector((center.x, center.y, floor_z - 0.002))
-    obj.rotation_euler = (0.0, 0.0, 0.0)
+    obj.rotation_euler = (0.0, 0.0, backdrop_yaw)
     obj.scale = Vector((scale, scale, scale))
     _ensure_linked_only_to(obj, studio_col)
     return obj
@@ -260,7 +270,7 @@ def frame_active_item(
         Vector((max_v.x, max_v.y, max_v.z)),
     )
 
-    view_dir = Vector((0.72, -1.0, 0.34)).normalized()
+    view_dir = STUDIO_VIEW_DIR
     rot_quat = (-view_dir).to_track_quat("-Z", "Y")
     cam_right = rot_quat @ Vector((1.0, 0.0, 0.0))
     cam_up = rot_quat @ Vector((0.0, 1.0, 0.0))
@@ -350,6 +360,79 @@ def setup_studio(context: bpy.types.Context, root: bpy.types.Object | None = Non
         context.view_layer.update()
 
     return studio_col
+
+
+def _configure_cycles_gpu_if_available(context: bpy.types.Context) -> str:
+    """Enables the fastest available Cycles GPU backend, returning the chosen backend or 'CPU'."""
+    prefs_root = getattr(context, "preferences", None)
+    cycles_addon = prefs_root.addons.get("cycles") if prefs_root is not None else None
+    if cycles_addon is None or cycles_addon.preferences is None:
+        return "CPU"
+
+    cp = cycles_addon.preferences
+    current_type = str(getattr(cp, "compute_device_type", "NONE"))
+    if current_type != "NONE":
+        cp.get_devices()
+        gpu_devs = [d for d in cp.devices if d.type == current_type]
+        if gpu_devs:
+            for dev in cp.devices:
+                dev.use = dev.type == current_type
+            return current_type
+
+    for backend in ("OPTIX", "CUDA", "METAL", "HIP", "ONEAPI"):
+        try:
+            cp.compute_device_type = backend
+        except TypeError:
+            continue
+        cp.get_devices()
+        gpu_devs = [d for d in cp.devices if d.type == backend]
+        if gpu_devs:
+            for dev in cp.devices:
+                dev.use = dev.type == backend
+            return backend
+
+    cp.compute_device_type = "NONE"
+    return "CPU"
+
+
+def _apply_agx_look(scene: bpy.types.Scene, look_name: str) -> None:
+    try:
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = look_name
+    except TypeError:
+        # Custom OCIO configs may omit AgX looks; leave existing view settings intact
+        pass
+
+
+def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
+    """Applies a portable 4K Cycles showcase or 1080p EEVEE preview render preset."""
+    scene = context.scene
+    if preset == "SHOWCASE_4K":
+        scene.render.engine = "CYCLES"
+        scene.render.resolution_x = 3840
+        scene.render.resolution_y = 2160
+        scene.render.resolution_percentage = 100
+
+        backend = _configure_cycles_gpu_if_available(context)
+        scene.cycles.device = "GPU" if backend != "CPU" else "CPU"
+        scene.cycles.samples = 128
+        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.adaptive_threshold = 0.01
+        scene.cycles.use_denoising = True
+        if hasattr(scene.cycles, "filter_width"):
+            scene.cycles.filter_width = 1.0
+        _apply_agx_look(scene, "AgX - Medium High Contrast")
+        return f"4K Cycles ({backend}, 128 adaptive samples, denoised, AgX)"
+
+    if preset == "FAST_PREVIEW":
+        scene.render.engine = "BLENDER_EEVEE"
+        scene.render.resolution_x = 1920
+        scene.render.resolution_y = 1080
+        scene.render.resolution_percentage = 100
+        _apply_agx_look(scene, "AgX - Medium High Contrast")
+        return "1080p EEVEE Fast Preview (AgX)"
+
+    raise ValueError(f"Unknown render preset: {preset!r}")
 
 
 # --- Reversible Material Helpers ---
@@ -672,8 +755,30 @@ class INSPECTEXPORT_OT_reset_materials(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class INSPECTEXPORT_OT_apply_render_preset(bpy.types.Operator):
+    bl_idname = "inspect_export.apply_render_preset"
+    bl_label = "Apply Render Preset"
+    bl_description = "Configure resolution, render engine, sampling, denoising, and AgX color management"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset: EnumProperty(
+        name="Preset",
+        items=(
+            ("SHOWCASE_4K", "4K Cycles", "3840x2160 Cycles (auto GPU, 128 adaptive samples, denoised, AgX)"),
+            ("FAST_PREVIEW", "1080p EEVEE", "1920x1080 EEVEE fast interactive preview"),
+        ),
+        default="SHOWCASE_4K",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        summary = apply_render_preset(context, self.preset)
+        self.report({"INFO"}, f"Applied render preset: {summary}")
+        return {"FINISHED"}
+
+
 CLASSES = (
     INSPECTEXPORT_OT_setup_studio,
     INSPECTEXPORT_OT_frame_active_item,
+    INSPECTEXPORT_OT_apply_render_preset,
     INSPECTEXPORT_OT_reset_materials,
 )

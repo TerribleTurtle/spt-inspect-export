@@ -210,6 +210,11 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
         row = studio_box.row(align=True)
         row.operator("inspect_export.setup_studio", icon="WORLD")
         row.operator("inspect_export.frame_active_item", text="Frame Item", icon="CAMERA_DATA")
+        preset_row = studio_box.row(align=True)
+        op_4k = preset_row.operator("inspect_export.apply_render_preset", text="4K Cycles", icon="RENDER_STILL")
+        op_4k.preset = "SHOWCASE_4K"
+        op_fast = preset_row.operator("inspect_export.apply_render_preset", text="1080p EEVEE", icon="SHADING_RENDERED")
+        op_fast.preset = "FAST_PREVIEW"
 
         mat_box = layout.box()
         mat_box.label(text="Reversible Material Tweaks", icon="MATERIAL")
