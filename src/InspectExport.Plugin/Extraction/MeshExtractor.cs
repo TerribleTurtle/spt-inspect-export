@@ -1,0 +1,198 @@
+using BepInEx.Logging;
+using InspectExport.Core;
+using UnityEngine;
+using SysVector2 = System.Numerics.Vector2;
+using SysVector3 = System.Numerics.Vector3;
+using SysVector4 = System.Numerics.Vector4;
+
+namespace InspectExport.Plugin.Extraction;
+
+/// <summary>
+/// Extracts Unity Mesh geometry via CPU arrays (when readable), SkinnedMeshRenderer.BakeMesh,
+/// or Unity 6000.5 disk .bundle parsing (when isReadable == false).
+/// </summary>
+internal sealed class MeshExtractor(ManualLogSource logger, ItemBundleLookup bundleLookup)
+{
+    private readonly ManualLogSource _logger = logger;
+    private readonly ItemBundleLookup _bundleLookup = bundleLookup;
+    private readonly Dictionary<IntPtr, DecodedMeshData?> _staticMeshCache = [];
+
+    public int FailedCount { get; private set; }
+
+    public DecodedMeshData? ExtractFromMeshFilter(MeshFilter meshFilter)
+    {
+        Mesh? mesh = meshFilter.sharedMesh;
+        if (mesh == null)
+        {
+            return null;
+        }
+
+        return ExtractStaticMesh(mesh);
+    }
+
+    public DecodedMeshData? ExtractFromSkinnedMeshRenderer(SkinnedMeshRenderer smr)
+    {
+        Mesh? baked = null;
+        try
+        {
+            baked = new Mesh();
+            smr.BakeMesh(baked, false);
+            if (baked.isReadable && baked.vertexCount > 0 && baked.subMeshCount > 0)
+            {
+                DecodedMeshData? decoded = ReadReadableUnityMesh(baked);
+                if (decoded is not null)
+                {
+                    return decoded;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"[MeshExtractor] BakeMesh failed on '{smr.name}', falling back to sharedMesh: {ex.Message}");
+        }
+        finally
+        {
+            if (baked != null)
+            {
+                UnityEngine.Object.Destroy(baked);
+            }
+        }
+
+        Mesh? shared = smr.sharedMesh;
+        return shared != null ? ExtractStaticMesh(shared) : null;
+    }
+
+    private DecodedMeshData? ExtractStaticMesh(Mesh mesh)
+    {
+        if (_staticMeshCache.TryGetValue(mesh.Pointer, out DecodedMeshData? cached))
+        {
+            return cached;
+        }
+
+        DecodedMeshData? result = null;
+        try
+        {
+            if (mesh.isReadable)
+            {
+                result = ReadReadableUnityMesh(mesh);
+            }
+            else
+            {
+                ParsedBundleMesh? bundleMesh = _bundleLookup.TryFindMesh(mesh);
+                if (bundleMesh is not null)
+                {
+                    result = bundleMesh.Geometry;
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        $"[MeshExtractor] Could not resolve non-readable mesh '{mesh.name}' (verts={mesh.vertexCount}, subMeshes={mesh.subMeshCount}) from loaded bundles.");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"[MeshExtractor] Error extracting mesh '{mesh.name}': {ex.GetType().Name}: {ex.Message}");
+        }
+
+        _staticMeshCache[mesh.Pointer] = result;
+        if (result is null)
+        {
+            FailedCount++;
+        }
+
+        return result;
+    }
+
+    private static DecodedMeshData? ReadReadableUnityMesh(Mesh mesh)
+    {
+        var unityVerts = mesh.vertices;
+        if (unityVerts is null || unityVerts.Length == 0)
+        {
+            return null;
+        }
+
+        int count = unityVerts.Length;
+        var positions = new SysVector3[count];
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 v = unityVerts[i];
+            positions[i] = new SysVector3(v.x, v.y, v.z);
+        }
+
+        SysVector3[]? normals = null;
+        var unityNormals = mesh.normals;
+        if (unityNormals is not null && unityNormals.Length == count)
+        {
+            normals = new SysVector3[count];
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 n = unityNormals[i];
+                normals[i] = new SysVector3(n.x, n.y, n.z);
+            }
+        }
+
+        SysVector2[]? uv0 = null;
+        var unityUv0 = mesh.uv;
+        if (unityUv0 is not null && unityUv0.Length == count)
+        {
+            uv0 = new SysVector2[count];
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 u = unityUv0[i];
+                uv0[i] = new SysVector2(u.x, u.y);
+            }
+        }
+
+        SysVector2[]? uv1 = null;
+        var unityUv1 = mesh.uv2;
+        if (unityUv1 is not null && unityUv1.Length == count)
+        {
+            uv1 = new SysVector2[count];
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 u = unityUv1[i];
+                uv1[i] = new SysVector2(u.x, u.y);
+            }
+        }
+
+        SysVector4[]? colors = null;
+        var unityColors = mesh.colors;
+        if (unityColors is not null && unityColors.Length == count)
+        {
+            colors = new SysVector4[count];
+            for (int i = 0; i < count; i++)
+            {
+                Color c = unityColors[i];
+                colors[i] = new SysVector4(c.r, c.g, c.b, c.a);
+            }
+        }
+
+        var subMeshes = new List<SubMeshIndices>(mesh.subMeshCount);
+        for (int s = 0; s < mesh.subMeshCount; s++)
+        {
+            var smDesc = mesh.GetSubMesh(s);
+            if (smDesc.topology != MeshTopology.Triangles || smDesc.indexCount <= 0)
+            {
+                continue;
+            }
+
+            var tris = mesh.GetTriangles(s);
+            if (tris is null || tris.Length < 3 || tris.Length % 3 != 0)
+            {
+                continue;
+            }
+
+            var indices = new int[tris.Length];
+            for (int i = 0; i < tris.Length; i++)
+            {
+                indices[i] = tris[i];
+            }
+            subMeshes.Add(new SubMeshIndices(s, indices));
+        }
+
+        return subMeshes.Count > 0
+            ? new DecodedMeshData(positions, normals, uv0, uv1, colors, subMeshes.ToArray())
+            : null;
+    }
+}
