@@ -49,7 +49,19 @@ public sealed record ExportMaterialDescriptor(
     float NormalScale = 1f,
     byte[]? EmissivePng = null,
     Vector3? EmissiveFactor = null,
-    InspectExportMaterialExtras? Extras = null);
+    InspectExportMaterialExtras? Extras = null,
+    float? SpecularFactor = null,
+    Vector3? SpecularColorFactor = null,
+    float? TransmissionFactor = null,
+    float? IndexOfRefraction = null);
+
+public sealed record GltfExportOptions(
+    bool FlattenWrappers = false,
+    bool CenterOrigin = false)
+{
+    public static readonly GltfExportOptions Default = new(FlattenWrappers: false, CenterOrigin: false);
+    public static readonly GltfExportOptions BlenderReady = new(FlattenWrappers: true, CenterOrigin: true);
+}
 
 public sealed record ExportMeshDescriptor(
     string Name,
@@ -79,18 +91,33 @@ public static class GltfExportBuilder
     public const string CoordinateSystemId = "gltf-rh-mirror-x";
 
     public static byte[] BuildGlb(ExportSceneDescriptor sceneDescriptor)
+        => BuildGlb(sceneDescriptor, GltfExportOptions.Default);
+
+    public static byte[] BuildGlb(ExportSceneDescriptor sceneDescriptor, GltfExportOptions options)
     {
         ArgumentNullException.ThrowIfNull(sceneDescriptor);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(sceneDescriptor.RootNode);
         ArgumentNullException.ThrowIfNull(sceneDescriptor.Materials);
         ArgumentNullException.ThrowIfNull(sceneDescriptor.RootExtras);
 
-        var sceneBuilder = new SceneBuilder(sceneDescriptor.SceneName);
-        JsonObject sceneExtras = BuildNodeExtrasJson(sceneDescriptor.RootExtras);
+        ExportSceneDescriptor workingScene = sceneDescriptor;
+        if (options.FlattenWrappers)
+        {
+            workingScene = SceneHierarchyNormalizer.FlattenWrappers(workingScene);
+        }
+
+        if (options.CenterOrigin)
+        {
+            workingScene = SceneHierarchyNormalizer.CenterAtOrigin(workingScene);
+        }
+
+        var sceneBuilder = new SceneBuilder(workingScene.SceneName);
+        JsonObject sceneExtras = BuildNodeExtrasJson(workingScene.RootExtras);
         ValidateBlenderSafeExtras(sceneExtras);
         sceneBuilder.Extras = sceneExtras;
 
-        MaterialBuilder[] materials = BuildMaterials(sceneDescriptor.Materials);
+        MaterialBuilder[] materials = BuildMaterials(workingScene.Materials);
         MaterialBuilder fallbackMaterial = new MaterialBuilder("inspect_export_default")
             .WithMetallicRoughnessShader()
             .WithAlpha(ToolkitAlphaMode.OPAQUE)
@@ -99,11 +126,11 @@ public static class GltfExportBuilder
 
         // Root node is always normalized to identity TRS per Phase 1 contract and always carries root extras
         NodeBuilder rootNodeBuilder = CreateNodeBuilder(
-            sceneDescriptor.RootNode,
+            workingScene.RootNode,
             parent: null,
             forceIdentityTransform: true,
-            fallbackExtras: sceneDescriptor.RootExtras);
-        AttachNodeAndChildren(sceneBuilder, sceneDescriptor.RootNode, rootNodeBuilder, materials, fallbackMaterial);
+            fallbackExtras: workingScene.RootExtras);
+        AttachNodeAndChildren(sceneBuilder, workingScene.RootNode, rootNodeBuilder, materials, fallbackMaterial);
 
         var gltfSettings = SceneBuilderSchema2Settings.Default;
         gltfSettings.AllowArmatureDuplicatedNames = true;
@@ -231,6 +258,30 @@ public static class GltfExportBuilder
             else if (emissiveFactor != Vector3.Zero)
             {
                 mat.WithEmissive(emissiveFactor, 1f);
+            }
+
+            if (desc.SpecularFactor is float specFactor && float.IsFinite(specFactor))
+            {
+                mat.WithSpecularFactor(null, Math.Clamp(specFactor, 0f, 1f));
+            }
+
+            if (desc.SpecularColorFactor is Vector3 specColor)
+            {
+                var clampedSpecColor = new Vector3(
+                    float.IsFinite(specColor.X) ? Math.Clamp(specColor.X, 0f, 1f) : 1f,
+                    float.IsFinite(specColor.Y) ? Math.Clamp(specColor.Y, 0f, 1f) : 1f,
+                    float.IsFinite(specColor.Z) ? Math.Clamp(specColor.Z, 0f, 1f) : 1f);
+                mat.WithSpecularColor(null, clampedSpecColor);
+            }
+
+            if (desc.TransmissionFactor is float transmission && float.IsFinite(transmission) && transmission > 0f)
+            {
+                mat.WithTransmission(null, Math.Clamp(transmission, 0f, 1f));
+            }
+
+            if (desc.IndexOfRefraction is float ior && float.IsFinite(ior) && ior >= 1f)
+            {
+                mat.IndexOfRefraction = ior;
             }
 
             if (desc.Extras is not null)

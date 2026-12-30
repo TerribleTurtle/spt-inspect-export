@@ -74,7 +74,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 return false;
             }
 
-            byte[] glbBytes = GltfExportBuilder.BuildGlb(collected.Scene);
+            byte[] glbBytes = GltfExportBuilder.BuildGlb(collected.Scene, GltfExportOptions.BlenderReady);
             string outputPath = ResolveOutputPath(displayName);
             string? dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir))
@@ -112,7 +112,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 $"meshes={collected.ExportedMeshCount} (failed={meshExtractor.FailedCount}), " +
                 $"skippedRenderers={collected.SkippedRendererCount}, " +
                 $"sockets={collected.OccupiedSocketCount} occupied / {collected.EmptySocketCount} empty, " +
-                $"materials={textureExtractor.Materials.Count}, blits={textureExtractor.BlitCount} (failed={textureExtractor.FailedTextureCount}) -> {outputPath}");
+                $"materials={textureExtractor.Materials.Count}, blits={textureExtractor.BlitCount} (failed={textureExtractor.FailedTextureCount}, pngCacheHits={textureExtractor.PngCacheHits}) -> {outputPath}");
             Notify($"Exported {fileName} ({glbBytes.Length / 1024} KB)");
             return true;
         }

@@ -200,6 +200,304 @@ public sealed class GltfExportBuilderTests
         Assert.Throws<ArgumentException>(() => GltfExportBuilder.BuildGlb(badMatScene));
     }
 
+    [Fact]
+    public void BuildGlb_WiresKhrMaterialsSpecularTransmissionAndIor()
+    {
+        var geo = CreateUnitQuadMesh(materialIndex: 0, size: 0.2f);
+        var geoGlass = CreateUnitQuadMesh(materialIndex: 1, size: 0.1f);
+        var extras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "MeshRenderer");
+
+        var weaponMat = new ExportMaterialDescriptor(
+            Name: "eft_polymer_mat",
+            AlphaMode: MaterialAlphaMode.Opaque,
+            MetallicFactor: 0f,
+            RoughnessFactor: 0.62f,
+            SpecularFactor: 0.45f,
+            SpecularColorFactor: new Vector3(0.75f, 0.72f, 0.70f));
+
+        var glassMat = new ExportMaterialDescriptor(
+            Name: "eft_optic_lens_mat",
+            AlphaMode: MaterialAlphaMode.Blend,
+            BaseColorFactor: new Vector4(0.9f, 0.95f, 1f, 0.15f),
+            MetallicFactor: 0f,
+            RoughnessFactor: 0.05f,
+            SpecularFactor: 0.8f,
+            SpecularColorFactor: new Vector3(0.9f, 0.95f, 1f),
+            TransmissionFactor: 0.92f,
+            IndexOfRefraction: 1.52f);
+
+        var glassChild = new ExportNodeDescriptor(
+            "optic_lens",
+            LocalTransform.Identity,
+            new ExportMeshDescriptor("lens_mesh", geoGlass),
+            extras);
+
+        var scene = new ExportSceneDescriptor(
+            "pbr_extensions_test",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("body_mesh", geo), extras, [glassChild]),
+            [weaponMat, glassMat],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        Assert.Contains("KHR_materials_specular", model.ExtensionsUsed);
+        Assert.Contains("KHR_materials_transmission", model.ExtensionsUsed);
+        Assert.Contains("KHR_materials_ior", model.ExtensionsUsed);
+
+        Material mat0 = Assert.Single(model.LogicalMaterials, m => m.Name == "eft_polymer_mat");
+        MaterialChannel? specFactorCh = mat0.FindChannel("SpecularFactor");
+        MaterialChannel? specColorCh = mat0.FindChannel("SpecularColor");
+        Assert.NotNull(specFactorCh);
+        Assert.NotNull(specColorCh);
+        Assert.InRange(MathF.Abs(specFactorCh.Value.GetFactor("SpecularFactor") - 0.45f), 0f, 1e-4f);
+        AssertVectorsClose(new Vector3(0.75f, 0.72f, 0.70f), new Vector3(specColorCh.Value.Color.X, specColorCh.Value.Color.Y, specColorCh.Value.Color.Z), 1e-4f);
+
+        Material mat1 = Assert.Single(model.LogicalMaterials, m => m.Name == "eft_optic_lens_mat");
+        MaterialChannel? transCh = mat1.FindChannel("Transmission");
+        Assert.NotNull(transCh);
+        Assert.InRange(MathF.Abs(transCh.Value.GetFactor("TransmissionFactor") - 0.92f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(mat1.IndexOfRefraction - 1.52f), 0f, 1e-4f);
+    }
+
+    [Fact]
+    public void BuildGlb_BlenderReady_FlattensWrappersCentersAabbAndPreservesPairwiseModSocketTransforms()
+    {
+        var rootExtras = new InspectExportNodeExtras("tpl_g3", "id_g3", "root", "root", true, "None", ["mod_reciever", "mod_magazine", "mod_stock"]);
+
+        // 8x8 synthetic textures encoded as lossless RGB24 PNGs
+        var albedoRaw = new byte[8 * 8 * 4];
+        var bumpRaw = new byte[8 * 8 * 4];
+        var specRaw = new byte[8 * 8 * 4];
+        for (int i = 0; i < 64; i++)
+        {
+            int o = i * 4;
+            albedoRaw[o + 0] = 95;
+            albedoRaw[o + 1] = 100;
+            albedoRaw[o + 2] = 108;
+            albedoRaw[o + 3] = 150;
+            // BC7-swizzled DXT5nm normal (R=254, G=128, B=128, A=140)
+            bumpRaw[o + 0] = 254;
+            bumpRaw[o + 1] = 128;
+            bumpRaw[o + 2] = 128;
+            bumpRaw[o + 3] = 140;
+            // _SpecMap.r = 90 (gunmetal gloss)
+            specRaw[o + 0] = 90;
+            specRaw[o + 1] = 255;
+            specRaw[o + 2] = 0;
+            specRaw[o + 3] = 255;
+        }
+        var albedoImg = new RgbaImage(8, 8, albedoRaw);
+        var bumpImg = new RgbaImage(8, 8, bumpRaw);
+        var specImg = new RgbaImage(8, 8, specRaw);
+
+        byte[] bcPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.FlipRowsVertical(albedoImg.Pixels, 8, 8), 8, 8);
+        byte[] normPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.UnpackNormalMap(bumpImg, NormalMapEncoding.UnityAgOrRg, flipVertical: true), 8, 8);
+        byte[] mrPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.PackFromEftSMap(specImg, specularness: 1.12f, flipVertical: true), 8, 8);
+
+        var mat = new ExportMaterialDescriptor(
+            Name: "g3_mat",
+            AlphaMode: MaterialAlphaMode.Opaque,
+            BaseColorFactor: new Vector4(0.8f, 0.8f, 0.8f, 1f),
+            MetallicFactor: 1f,
+            RoughnessFactor: 1f,
+            BaseColorPng: bcPng,
+            MetallicRoughnessPng: mrPng,
+            NormalPng: normPng,
+            SpecularFactor: TextureChannelPacker.ComputeEftSpecularFactor(150f / 255f, 1.0f, 1.1f),
+            SpecularColorFactor: new Vector3(0.75f, 0.75f, 0.75f),
+            Extras: new InspectExportMaterialExtras(
+                ShaderName: "p0/Reflective/Bumped Specular SMap",
+                RenderQueue: 2000,
+                TexturePropertyNames: ["_MainTex", "_BumpMap", "_SpecMap"],
+                FloatPropertyNames: ["_Specularness", "_Glossness"],
+                FloatPropertyValues: [1.12, 1.0]));
+
+        var glassMat = new ExportMaterialDescriptor(
+            Name: "g3_optic_glass_mat",
+            AlphaMode: MaterialAlphaMode.Blend,
+            BaseColorFactor: new Vector4(0.85f, 0.92f, 1f, 0.15f),
+            MetallicFactor: 0f,
+            RoughnessFactor: 0.05f,
+            SpecularFactor: 0.85f,
+            SpecularColorFactor: new Vector3(0.9f, 0.95f, 1f),
+            TransmissionFactor: 0.92f,
+            IndexOfRefraction: 1.52f,
+            Extras: new InspectExportMaterialExtras(
+                ShaderName: "Custom/OpticGlass",
+                RenderQueue: 3000,
+                TexturePropertyNames: [],
+                FloatPropertyNames: ["_Shininess"],
+                FloatPropertyValues: [0.08]));
+
+        var aimCamera = new ExportNodeDescriptor(
+            "mod_aim_camera",
+            new LocalTransform(new Vector3(0.0f, 0.013f, -0.244f), Quaternion.Identity, Vector3.One),
+            Mesh: null,
+            Extras: new InspectExportNodeExtras("", "", "mod_aim_camera", "root/mod_reciever/mod_sight_rear/mod_aim_camera", false, "None"));
+
+        var sightRear = new ExportNodeDescriptor(
+            "mod_sight_rear",
+            new LocalTransform(new Vector3(0.0f, 0.143f, 0.095f), Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.12f, -0.05f, 0.03f)), Vector3.One),
+            Mesh: null,
+            Extras: new InspectExportNodeExtras("tpl_sight", "id_sight", "mod_sight_rear", "root/mod_reciever/mod_sight_rear", true, "None", ["mod_aim_camera"]),
+            Children:
+            [
+                new ExportNodeDescriptor(
+                    "sight_rear_g3_drum",
+                    LocalTransform.Identity,
+                    Mesh: new ExportMeshDescriptor("sight_mesh", CreateUnitQuadMesh(1, 0.04f)),
+                    Extras: new InspectExportNodeExtras("tpl_sight", "id_sight", "", "root/mod_reciever/mod_sight_rear", true, "MeshRenderer"),
+                    Children: [aimCamera]),
+            ]);
+
+        var muzzle = new ExportNodeDescriptor(
+            "mod_muzzle",
+            new LocalTransform(new Vector3(0.0f, -0.545f, 0.054f), Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(-0.2f, 0.1f, 0.35f)), Vector3.One),
+            Mesh: new ExportMeshDescriptor("muzzle_mesh", CreateUnitQuadMesh(0, 0.08f)),
+            Extras: new InspectExportNodeExtras("tpl_muz", "id_muz", "mod_muzzle", "root/mod_reciever/mod_muzzle", true, "MeshRenderer"));
+
+        var receiver = new ExportNodeDescriptor(
+            "mod_reciever",
+            new LocalTransform(new Vector3(0.0f, -0.413f, -0.057f), Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.05f, 0.18f, -0.07f)), Vector3.One),
+            Mesh: null,
+            Extras: new InspectExportNodeExtras("tpl_rec", "id_rec", "mod_reciever", "root/mod_reciever", true, "None", ["mod_muzzle", "mod_sight_rear"]),
+            Children:
+            [
+                new ExportNodeDescriptor(
+                    "reciever_g3_upper",
+                    LocalTransform.Identity,
+                    Mesh: new ExportMeshDescriptor("rec_mesh", CreateUnitQuadMesh(0, 0.3f)),
+                    Extras: new InspectExportNodeExtras("tpl_rec", "id_rec", "", "root/mod_reciever", true, "MeshRenderer"),
+                    Children: [muzzle, sightRear]),
+            ]);
+
+        var magazine = new ExportNodeDescriptor(
+            "mod_magazine",
+            new LocalTransform(new Vector3(0.0f, -0.498f, -0.015f), Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.0f, -0.1f, 0.0f)), Vector3.One),
+            Mesh: new ExportMeshDescriptor("mag_mesh", CreateUnitQuadMesh(0, 0.15f)),
+            Extras: new InspectExportNodeExtras("tpl_mag", "id_mag", "mod_magazine", "root/mod_magazine", true, "MeshRenderer"));
+
+        // Wrap in Tarkov boilerplate hierarchy: _container -> _model.generated(Clone) -> Weapon_root -> Weapon_root_anim -> weapon
+        var weaponWrapper = new ExportNodeDescriptor("weapon", LocalTransform.Identity, null, null, [receiver, magazine]);
+        var animWrapper = new ExportNodeDescriptor("Weapon_root_anim", LocalTransform.Identity, null, null, [weaponWrapper]);
+        var weaponRootWrapper = new ExportNodeDescriptor(
+            "Weapon_root",
+            new LocalTransform(new Vector3(-0.133f, -0.058f, -0.010f), Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.4f, -0.25f, 0.15f)), Vector3.One),
+            null,
+            null,
+            [animWrapper]);
+        var generatedWrapper = new ExportNodeDescriptor("weapon_hk_g3_model.generated(Clone)", LocalTransform.Identity, null, null, [weaponRootWrapper]);
+        var containerRoot = new ExportNodeDescriptor("weapon_hk_g3_container", LocalTransform.Identity, null, rootExtras, [generatedWrapper]);
+
+        var scene = new ExportSceneDescriptor("weapon_hk_g3", containerRoot, [mat, glassMat], rootExtras);
+
+        byte[] rawGlb = GltfExportBuilder.BuildGlb(scene, GltfExportOptions.Default);
+        byte[] readyGlb = GltfExportBuilder.BuildGlb(scene, GltfExportOptions.BlenderReady);
+
+        string? benchGlbPath = Environment.GetEnvironmentVariable("INSPECT_EXPORT_WRITE_BENCH_GLB");
+        if (!string.IsNullOrWhiteSpace(benchGlbPath))
+        {
+            string? dir = Path.GetDirectoryName(benchGlbPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllBytes(benchGlbPath, readyGlb);
+        }
+
+        string? benchBasePath = Environment.GetEnvironmentVariable("INSPECT_EXPORT_WRITE_BENCH_BASELINE_GLB");
+        if (!string.IsNullOrWhiteSpace(benchBasePath))
+        {
+            string? dir = Path.GetDirectoryName(benchBasePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllBytes(benchBasePath, rawGlb);
+        }
+
+        using var msRaw = new MemoryStream(rawGlb);
+        using var msReady = new MemoryStream(readyGlb);
+        ModelRoot rawModel = ModelRoot.ReadGLB(msRaw);
+        ModelRoot readyModel = ModelRoot.ReadGLB(msReady);
+
+        // Root name stripped of _container and stays at identity TRS
+        Node readyRoot = Assert.Single(readyModel.LogicalScenes[0].VisualChildren);
+        Assert.Equal("weapon_hk_g3", readyRoot.Name);
+        Assert.Equal(Vector3.Zero, readyRoot.LocalTransform.Translation);
+        Assert.Equal(Quaternion.Identity, readyRoot.LocalTransform.Rotation);
+        Assert.Equal(Vector3.One, readyRoot.LocalTransform.Scale);
+
+        // Boilerplate wrappers collapsed (0 remain)
+        string[] forbidden = ["weapon_hk_g3_model.generated(Clone)", "Weapon_root", "Weapon_root_anim", "weapon"];
+        foreach (string wrapperName in forbidden)
+        {
+            Assert.DoesNotContain(readyModel.LogicalNodes, n => n.Name.Equals(wrapperName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // All mod_* sockets (occupied + empty) and part nodes preserved
+        string[] expectedSockets = ["mod_reciever", "mod_magazine", "mod_muzzle", "mod_sight_rear", "mod_aim_camera"];
+        foreach (string sock in expectedSockets)
+        {
+            Assert.Contains(readyModel.LogicalNodes, n => n.Name == sock);
+        }
+        Assert.Contains(readyModel.LogicalNodes, n => n.Name == "reciever_g3_upper");
+        Assert.Contains(readyModel.LogicalNodes, n => n.Name == "sight_rear_g3_drum");
+
+        // World-space AABB centered at (0, 0, 0) within 1e-5
+        var minV = new Vector3(float.PositiveInfinity);
+        var maxV = new Vector3(float.NegativeInfinity);
+        foreach (Node node in readyModel.LogicalNodes)
+        {
+            if (node.Mesh is null) continue;
+            Matrix4x4 world = node.WorldMatrix;
+            foreach (MeshPrimitive prim in node.Mesh.Primitives)
+            {
+                foreach (Vector3 pos in prim.GetVertexAccessor("POSITION").AsVector3Array())
+                {
+                    Vector3 w = Vector3.Transform(pos, world);
+                    minV = Vector3.Min(minV, w);
+                    maxV = Vector3.Max(maxV, w);
+                }
+            }
+        }
+        Vector3 aabbCenter = (minV + maxV) * 0.5f;
+        Assert.True(aabbCenter.Length() <= 1e-5f, $"Expected centered AABB within 1e-5, got {aabbCenter} (len={aabbCenter.Length()})");
+
+        // Pairwise mod_* relative transform invariance <= 1e-6 across EVERY pair (A, B)
+        Dictionary<string, Matrix4x4> rawWorld = expectedSockets.ToDictionary(s => s, s => rawModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
+        Dictionary<string, Matrix4x4> readyWorld = expectedSockets.ToDictionary(s => s, s => readyModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
+
+        foreach (string a in expectedSockets)
+        {
+            Assert.True(Matrix4x4.Invert(rawWorld[a], out Matrix4x4 rawInvA));
+            Assert.True(Matrix4x4.Invert(readyWorld[a], out Matrix4x4 readyInvA));
+            foreach (string b in expectedSockets)
+            {
+                // Row-vector relative transform from A to B: M_B * inv(M_A)
+                Matrix4x4 relRaw = rawWorld[b] * rawInvA;
+                Matrix4x4 relReady = readyWorld[b] * readyInvA;
+                float maxDiff = MaxMatrixElementDiff(relRaw, relReady);
+                Assert.True(
+                    maxDiff <= 1e-6f,
+                    $"Pairwise mod_* relative transform drift ({a} -> {b}) = {maxDiff:E3} > 1e-6");
+            }
+        }
+    }
+
+    private static float MaxMatrixElementDiff(Matrix4x4 a, Matrix4x4 b)
+    {
+        float max = 0f;
+        for (int r = 0; r < 4; r++)
+        {
+            for (int c = 0; c < 4; c++)
+            {
+                float d = MathF.Abs(a[r, c] - b[r, c]);
+                if (d > max) max = d;
+            }
+        }
+        return max;
+    }
+
     private static readonly LocalTransform SyntheticScopeUnityTransform = new(
         new Vector3(0.02f, 0.14f, 0.25f),
         Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.35f, -0.2f, 0.1f)),
