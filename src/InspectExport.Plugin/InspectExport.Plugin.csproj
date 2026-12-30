@@ -22,8 +22,6 @@
   <ItemGroup>
     <Reference Include="SPTushonka.Common" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll" Private="false" />
     <Reference Include="SPTushonka.Reflection" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" Private="false" />
-    <Reference Include="ConfigurationManager" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\ConfigurationManager.dll" Private="false" />
-    <Reference Include="BepInEx.KeyboardShortcut" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\BepInEx.KeyboardShortcut.dll" Private="false" />
   </ItemGroup>
 
   <Target Name="ValidateSptPath" BeforeTargets="ResolveAssemblyReferences">
@@ -32,8 +30,6 @@
     <ItemGroup>
       <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll" />
       <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" />
-      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\ConfigurationManager.dll" />
-      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\BepInEx.KeyboardShortcut.dll" />
       <_MissingSptDlls Include="@(_RequiredSptDlls)" Condition="!Exists('%(Identity)')" />
     </ItemGroup>
     <Error Condition="'@(_MissingSptDlls)' != ''"

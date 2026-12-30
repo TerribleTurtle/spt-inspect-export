@@ -102,7 +102,7 @@ internal static class ModdingScreenButtonPatches
             if (LoggedMissingBackButtonScreens.Add(screenName))
             {
                 Plugin.Logger.LogWarning(
-                    $"[InspectExport] Could not locate _backButton on {screenName}; hotkey export remains available.");
+                    $"[InspectExport] Could not locate _backButton on {screenName}; export button skipped.");
             }
             return;
         }

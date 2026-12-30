@@ -5,10 +5,9 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 ## SPT 5.0 Exporter Features
 
 - **Target environment:** SPT 5.0 (`net10.0`, `BepInEx.Unity.IL2CPP`, EFT `1.3.5.1`, Unity `6000.5.7f1`) and Blender `4.2+` / `5.3+`.
-- **In-game export triggers:**
+- **In-game export buttons:**
   - **Inspect window:** `EXPORT` button in the caption bar (positioned dynamically to the left of sibling buttons, including `UIFixes` resize/snap buttons, with zero overlap).
   - **Edit Preset & Weapon Modding screens:** `EXPORT GLB` button beside `BACK`.
-  - **Hotkey:** `F9` (configurable via `F12` Configuration Manager; suppressed while typing in text inputs) targeting the most recently active 3D preview.
 - **Geometry & hierarchy:** Hybrid live preview + pure C# Unity `6000.5.7f1` `.bundle` mesh reader (supports vanilla and custom SPT mods), forces LOD0, skips `ShadowsOnly` and non-physical flashlight/laser VFX helper renderers, bakes `SkinnedMeshRenderer` gear to posed meshes, collapses Tarkov boilerplate wrappers, parents attachment sub-parts under each mod's primary mesh (keeping base weapon internals separate for exploded views), centers the root AABB at `(0, 0, 0)`, converts Unity coordinates/UVs to glTF right-handed (`mirror-X`, `v' = 1 - v`), and preserves both occupied and empty `mod_*` attachment sockets with exact pairwise relative transforms.
 - **Textures & materials:** Captures GPU textures via format-aware `RenderTexture` blits, unpacks DXT5nm/BC5/BC7-swizzled normal maps, maps EFT specular/gloss/tint shaders into Blender Principled BSDF (`KHR_materials_specular`, Blinn-Phong-to-GGX roughness, clean glass/optic `KHR_materials_transmission` + `KHR_materials_ior`), and embeds lossless RGB24/RGBA8 PNGs directly inside each `.glb`.
 - **Metadata contract:** Stores item, slot (`slotId`, `slotPath`, `occupied`), and EFT shader metadata in root/node/material `extras.inspectExport` (`schemaVersion: 1`) using Blender-safe homogeneous arrays.
@@ -25,7 +24,11 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 ### SPT 5.0 Mod
 1. Download or build `InspectExport-<Version>-spt5.0.zip` and extract it into your SPT 5.0 root folder (so the DLLs land in `BepInEx\plugins\InspectExport\`).
 2. Launch SPT 5.0 and open any **Inspect**, **Edit Preset**, or **Weapon Modding** window.
-3. Click **EXPORT** / **EXPORT GLB** or press **F9** once the 3D preview finishes loading.
+3. Click **EXPORT** / **EXPORT GLB** once the 3D preview finishes loading.
+
+> **Good to know before exporting:**
+> - **Brief freeze on large items:** Exporting heavily modded weapons can freeze the game for roughly 5–10 seconds while textures are captured and PNG-compressed — this is normal, so wait for the export confirmation toast instead of closing the game.
+> - **Export quality follows your Graphics settings:** Textures are captured at your active EFT **Texture Quality** setting. Set **Texture Quality** to **High** in game settings for full-resolution exports (Medium/Low export lower mipmap resolutions).
 
 ### Companion Blender Extension (`4.2+` / `5.3+`)
 1. Download or build `dist/inspect_export-0.1.0.zip`.
@@ -36,7 +39,6 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `General / Export Hotkey` | `F9` | Hotkey to export the active inspected or modded 3D preview. |
 | `General / Export Directory` | `Downloads\InspectExport` | Output folder for exported `.glb` files. |
 | `Export / Include Empty Sockets` | `true` | Keep unoccupied `mod_*` sockets as empty glTF nodes for Blender snapping. |
 | `Export / Overwrite Existing` | `false` | Overwrite `<ItemName>.glb` instead of appending a timestamp. |

@@ -6,7 +6,6 @@ using EFT.InventoryLogic;
 using EFT.UI.WeaponModding;
 using InspectExport.Core;
 using InspectExport.Plugin.Extraction;
-using InspectExport.Plugin.Patches;
 using UnityEngine;
 
 namespace InspectExport.Plugin;
@@ -19,19 +18,6 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
     private readonly ManualLogSource _logger = logger;
     private readonly BundleIndex _bundleIndex = bundleIndex;
     private bool _isExporting;
-
-    public bool TryExportActivePreview()
-    {
-        WeaponPreview? preview = FindTopActivePreview();
-        if (preview == null)
-        {
-            _logger.LogWarning("[InspectExport] No active WeaponPreview found.");
-            Notify("InspectExport: Open an Inspect, Edit Build, or Modding screen first.");
-            return false;
-        }
-
-        return TryExportPreview(preview);
-    }
 
     public bool TryExportPreview(WeaponPreview? preview)
     {
@@ -132,32 +118,6 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
         {
             _isExporting = false;
         }
-    }
-
-    private static WeaponPreview? FindTopActivePreview()
-    {
-        WeaponPreview? tracked = PreviewTracker.TryGetTopActivePreview();
-        if (tracked != null)
-        {
-            return tracked;
-        }
-
-        var all = UnityEngine.Object.FindObjectsOfType<WeaponPreview>();
-        if (all is null)
-        {
-            return null;
-        }
-
-        for (int i = all.Length - 1; i >= 0; i--)
-        {
-            WeaponPreview? p = all[i];
-            if (p != null && p.gameObject != null && p.gameObject.activeInHierarchy && p._originalObject != null)
-            {
-                return p;
-            }
-        }
-
-        return null;
     }
 
     private static string ResolveItemDisplayName(Item? item, GameObject rootObject)

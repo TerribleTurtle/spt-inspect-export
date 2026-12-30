@@ -45,7 +45,7 @@ internal sealed class InspectPanelButtonPatch : ModulePatch
                 {
                     _loggedMissingCaptionWarning = true;
                     Plugin.Logger.LogWarning(
-                        "[InspectExport] Could not locate Inner/Caption Panel/Close Button on ItemSpecificationPanel; hotkey export remains available.");
+                        "[InspectExport] Could not locate Inner/Caption Panel/Close Button on ItemSpecificationPanel; export button skipped.");
                 }
                 return;
             }

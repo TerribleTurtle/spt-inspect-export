@@ -28,15 +28,12 @@ public sealed class Plugin : BasePlugin
             ClassInjector.RegisterTypeInIl2Cpp<CaptionButtonRepositioner>();
         }
 
-        AddComponent<ExportHotkeyBehaviour>();
-
         var patchManager = new PatchManager(this);
-        patchManager.AddPatches(PreviewTracker.CreatePatches());
         patchManager.AddPatch(new InspectPanelButtonPatch());
         patchManager.AddPatches(ModdingScreenButtonPatches.CreatePatches());
         patchManager.EnablePatches();
 
         Logger.LogInfo(
-            $"InspectExport loaded (hotkey={ExportConfig.ExportHotkey.Value}, dir='{ExportConfig.ExportDirectory.Value}').");
+            $"InspectExport loaded (dir='{ExportConfig.ExportDirectory.Value}').");
     }
 }

@@ -1,7 +1,5 @@
 using System.Runtime.InteropServices;
 using BepInEx.Configuration;
-using UnityEngine;
-using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 
 namespace InspectExport.Plugin;
 
@@ -9,19 +7,12 @@ internal static class ExportConfig
 {
     private static readonly Guid FolderIdDownloads = new("374DE290-123F-4565-9164-39C4925E467B");
 
-    public static ConfigEntry<KeyboardShortcut> ExportHotkey { get; private set; } = null!;
     public static ConfigEntry<string> ExportDirectory { get; private set; } = null!;
     public static ConfigEntry<bool> IncludeEmptySockets { get; private set; } = null!;
     public static ConfigEntry<bool> OverwriteExisting { get; private set; } = null!;
 
     public static void Init(ConfigFile config)
     {
-        ExportHotkey = config.Bind(
-            "General",
-            "Export Hotkey",
-            new KeyboardShortcut(KeyCode.F9),
-            "Hotkey to export the currently inspected or modded 3D item to a self-contained .glb file.");
-
         ExportDirectory = config.Bind(
             "General",
             "Export Directory",
