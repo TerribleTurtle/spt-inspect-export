@@ -16,24 +16,15 @@
   <ItemGroup>
     <PackageReference Include="BepInEx.Unity.IL2CPP" Version="[6.0.0-be.106]" IncludeAssets="compile" PrivateAssets="all" />
     <PackageReference Include="EscapeFromTushonka.GameLibs" Version="[1.3.5.1-48982.8]" IncludeAssets="compile" PrivateAssets="all" />
+    <PackageReference Include="SPTushonka.Modules" Version="[5.0.0]" IncludeAssets="compile" PrivateAssets="all" />
     <PackageReference Include="BepInEx.PluginInfoProps" Version="1.1.0" PrivateAssets="all" />
   </ItemGroup>
 
-  <ItemGroup>
-    <Reference Include="SPTushonka.Common" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll" Private="false" />
-    <Reference Include="SPTushonka.Reflection" HintPath="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" Private="false" />
-  </ItemGroup>
-
-  <Target Name="ValidateSptPath" BeforeTargets="ResolveAssemblyReferences">
+  <Target Name="ValidateSptPath" BeforeTargets="DeployToSpt">
     <Error Condition="'$(SPTPath)' == ''"
            Text="SPTPath is not set. Set SPT_PATH env var or create an untracked InspectExport.Plugin.csproj.user defining &lt;SPTPath&gt;." />
-    <ItemGroup>
-      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll" />
-      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" />
-      <_MissingSptDlls Include="@(_RequiredSptDlls)" Condition="!Exists('%(Identity)')" />
-    </ItemGroup>
-    <Error Condition="'@(_MissingSptDlls)' != ''"
-           Text="SPTPath ('$(SPTPath)') is missing required SPT assemblies: @(_MissingSptDlls, ', '). Set SPT_PATH env var or update InspectExport.Plugin.csproj.user." />
+    <Error Condition="!Exists('$(SPTPath)\BepInEx\plugins')"
+           Text="SPTPath ('$(SPTPath)') does not appear to be an SPT 5.0 root folder (missing BepInEx\plugins)." />
   </Target>
 
   <Target Name="ResolveInspectExportPayload" DependsOnTargets="Build">
@@ -53,24 +44,5 @@
     <MakeDir Directories="$(_DeployDir)" />
     <Copy SourceFiles="@(InspectExportPayloadFiles)" DestinationFolder="$(_DeployDir)" SkipUnchangedFiles="false" />
     <Message Importance="High" Text="Deployed InspectExport to $(_DeployDir)" />
-  </Target>
-
-  <Target Name="PackRelease" DependsOnTargets="ResolveInspectExportPayload">
-    <PropertyGroup>
-      <_ReleaseStageDir>$(IntermediateOutputPath)release-stage</_ReleaseStageDir>
-      <_ReleasePluginDir>$(_ReleaseStageDir)\BepInEx\plugins\InspectExport</_ReleasePluginDir>
-      <_ReleaseDistDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\dist'))</_ReleaseDistDir>
-      <_ReleaseZipPath>$(_ReleaseDistDir)\InspectExport-$(Version)-spt5.0.zip</_ReleaseZipPath>
-      <_RepoLicensePath>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\LICENSE'))</_RepoLicensePath>
-    </PropertyGroup>
-    <ItemGroup>
-      <_ReleaseFiles Include="@(InspectExportPayloadFiles)" />
-      <_ReleaseFiles Include="$(_RepoLicensePath)" Condition="Exists('$(_RepoLicensePath)')" />
-    </ItemGroup>
-    <RemoveDir Directories="$(_ReleaseStageDir)" />
-    <MakeDir Directories="$(_ReleasePluginDir);$(_ReleaseDistDir)" />
-    <Copy SourceFiles="@(_ReleaseFiles)" DestinationFolder="$(_ReleasePluginDir)" SkipUnchangedFiles="false" />
-    <ZipDirectory SourceDirectory="$(_ReleaseStageDir)" DestinationFile="$(_ReleaseZipPath)" Overwrite="true" />
-    <Message Importance="High" Text="Packed InspectExport release archive -> $(_ReleaseZipPath)" />
   </Target>
 </Project>

@@ -34,13 +34,13 @@ Inspect Export is split into three focused components:
 ## Building from Source
 
 ### Prerequisites
-- [.NET 10 SDK](https://dotnet.microsoft.com/)
-- Local SPT 5.0 installation (required only to build `InspectExport.Plugin`, not to run `InspectExport.Tests`)
-- Blender 4.2+ or 5.3+ (optional, for packaging and running the Blender extension test suite)
+- [.NET 10 SDK](https://dotnet.microsoft.com/) (builds the full solution, unit tests, and release archives via NuGet with zero local game DLLs required)
+- Local SPT 5.0 installation (optional, only required for `-t:DeployToSpt`)
+- Blender 4.2+ or 5.3+ (optional, for running the headless Blender extension test suite)
 
-### Configuring Local SPT Paths
+### Configuring Local SPT Deployment (Optional)
 
-`InspectExport.Plugin` resolves local SPT assemblies via the `SPT_PATH` environment variable or an untracked `src/InspectExport.Plugin/InspectExport.Plugin.csproj.user` file:
+`-t:DeployToSpt` resolves your local SPT 5.0 install folder via the `SPT_PATH` environment variable or an untracked `src/InspectExport.Plugin/InspectExport.Plugin.csproj.user` file:
 
 ```xml
 <Project>
@@ -55,18 +55,15 @@ Game DLLs and hardcoded local paths are never committed to the repository.
 ### Build, Deploy & Package Commands
 
 ```powershell
-# 1. Run core unit tests (works on any clean clone without SPT installed)
-dotnet test tests/InspectExport.Tests/InspectExport.Tests.csproj
+# 1. Build, test, and deterministically package both release archives (dist/*.zip)
+./release.ps1 -PackageOnly
 
-# 2. Build the Release client plugin
-$env:SPT_PATH = "<path-to-spt-5.0-root>"
-dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release --no-incremental
+# 2. Run unit tests directly
+dotnet test InspectExport.sln
 
 # 3. Deploy directly to your local SPT 5.0 install (BepInEx\plugins\InspectExport\)
+$env:SPT_PATH = "<path-to-spt-5.0-root>"
 dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:DeployToSpt
-
-# 4. Package deterministic release zip -> dist/InspectExport-<Version>-spt5.0.zip
-dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:PackRelease
 ```
 
 ### Blender Extension Validation & Verification

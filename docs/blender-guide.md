@@ -2,12 +2,7 @@
 
 The companion Inspect Export Blender extension supports Blender 4.2+ through 5.3+ and lives in the 3D Viewport sidebar (press `N` -> Inspect Export).
 
-<!-- IMAGE PLACEHOLDER: Sidebar Panel Overview
-     Suggested shot: Cropped screenshot of the Blender 3D Viewport N-panel showing the Inspect Export tab.
-     Save to: docs/images/blender-sidebar-panels.png
-     Uncomment the line below when ready:
-![Inspect Export sidebar panels in Blender](docs/images/blender-sidebar-panels.png)
--->
+![Inspect Export sidebar panels in Blender](images/blender-sidebar-panels.png)
 
 ---
 
@@ -35,12 +30,7 @@ Each imported item is placed in its own Outliner Collection by default. Empty `m
   - Reticles (emissive reticle planes)
 - Show All Parts: restores viewport visibility across every mesh on the active item.
 
-<!-- IMAGE PLACEHOLDER: Exploded View Example
-     Suggested shot: Side-by-side or single studio shot of an assembled weapon vs. exploded view.
-     Save to: docs/images/blender-exploded-view.png
-     Uncomment the line below when ready:
-![Non-destructive exploded view in Blender](docs/images/blender-exploded-view.png)
--->
+![Non-destructive exploded view in Blender](images/blender-exploded-view.jpg)
 
 ---
 
@@ -52,13 +42,6 @@ Each imported item is placed in its own Outliner Collection by default. Empty `m
 - 4K Cycles: configures Cycles (auto-selecting GPU when available) at `3840x2160`, 128 adaptive denoised samples, sharp pixel filter, and AgX color management.
 - 1080p EEVEE: configures EEVEE (`BLENDER_EEVEE_NEXT` on 4.2-4.5, `BLENDER_EEVEE` on 5.x) at `1920x1080` for fast lookdev previews.
 - Render Image (`F12`): launches a still render directly from the sidebar.
-
-<!-- IMAGE PLACEHOLDER: Studio Render Example
-     Suggested shot: Clean 4K Cycles render produced using the built-in Studio preset.
-     Save to: docs/images/blender-4k-cycles-render.png
-     Uncomment the line below when ready:
-![Example 4K Cycles studio render using Inspect Export](docs/images/blender-4k-cycles-render.png)
--->
 
 ### Surface & Materials
 Switch Apply To between Whole Weapon and Selected Part. In Selected Part mode, shared materials are automatically isolated for the selected mesh so you can dial in one receiver, suppressor, or optic lens without altering the rest of the build.
@@ -72,6 +55,10 @@ Switch Apply To between Whole Weapon and Selected Part. In Selected Part mode, s
 
 Every slider has an individual reset button, and Reset All Materials restores the original imported materials and removes any temporary per-part clones.
 
+| Optic Glass & Material Detail | Windowed Magazine & Loaded Ammo |
+| :---: | :---: |
+| ![Transparent optic glass and normal detail in Blender](images/blender-optic-glass.png) | ![Windowed PMAG with loaded .300 BLK rounds in Blender](images/blender-magazine-ammo.jpg) |
+
 ---
 
 ## 4. Sockets & Kitbash
@@ -83,12 +70,7 @@ Open the collapsible Sockets & Kitbash panel to inspect or swap attachments betw
 - Select / Detach: selects the highlighted socket or safely detaches its mounted attachment. If the item is exploded, Detach resets the explode offset first so coordinates stay exact. Combined mesh sockets are protected by default; enable Clone Mesh Socket if you want a detached duplicate instead.
 - Snap Attachment: pick any attachment object under Part, optionally enable Swap Existing if the target socket is already occupied, and click Snap Attachment to align and parent it directly onto the selected socket (with hierarchy cycle protection and automatic Collection syncing).
 
-<!-- IMAGE PLACEHOLDER: Socket Browser & Kitbash Snapping
-     Suggested shot: Screenshot showing visible mod_* socket axes and swapping an optic or muzzle device between two exports.
-     Save to: docs/images/blender-sockets-kitbash.png
-     Uncomment the line below when ready:
-![Socket browser and kitbash snapping in Blender](docs/images/blender-sockets-kitbash.png)
--->
+![Socket browser and kitbash snapping in Blender](images/blender-sockets-kitbash.png)
 
 ---
 

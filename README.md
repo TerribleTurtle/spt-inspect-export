@@ -4,12 +4,7 @@ A local 3D preview exporter for SPT 5.0 paired with a companion Blender (4.2+ / 
 
 Export any weapon or item directly from your in-game preview into a self-contained `.glb` file, then open it in Blender with every attachment, internal part, material, and mounting socket neatly organized for studio renders, exploded views, reference study, and personal kitbashing.
 
-<!-- IMAGE PLACEHOLDER: Hero Studio Render
-     Suggested shot: A 16:9 Blender Cycles studio render of a fully built rifle (or split view showing in-game inspect next to the Blender render).
-     Save to: docs/images/hero-studio-render.png
-     Uncomment the line below when ready:
-![Inspect Export studio render in Blender](docs/images/hero-studio-render.png)
--->
+![Exploded SIG MCX studio render in Blender](docs/images/blender-exploded-view.jpg)
 
 ---
 
@@ -21,12 +16,9 @@ Export any weapon or item directly from your in-game preview into a self-contain
 - Ready-to-render materials: embeds lossless PNG textures directly inside each `.glb`, decodes normal maps and surface roughness for Blender Principled BSDF, and sets up transparent optic glass.
 - Vanilla and custom mod support: works with standard SPT 5.0 items as well as custom modded weapons and attachments.
 
-<!-- IMAGE PLACEHOLDER: In-Game Export Buttons
-     Suggested shot: Screenshot of the Inspect window showing the EXPORT button (or Weapon Modding showing EXPORT GLB).
-     Save to: docs/images/ingame-export-buttons.png
-     Uncomment the line below when ready:
-![In-game EXPORT button in the SPT 5.0 Inspect window](docs/images/ingame-export-buttons.png)
--->
+![In-game EXPORT button in the SPT 5.0 Inspect window](docs/images/inspect-export-button.png)
+
+![In-game EXPORT GLB button in SPT 5.0 Weapon Builds](docs/images/modding-export-button.png)
 
 ### Companion Blender Extension (4.2+ / 5.3+)
 - One-click import: scans your export folder from the 3D View (`N`) -> Inspect Export sidebar (or File -> Import -> Inspect Export (.glb)) and organizes each item into its own Collection.
@@ -35,12 +27,11 @@ Export any weapon or item directly from your in-game preview into a self-contain
 - Reversible material controls: adjust Roughness, Sharpness, Glass Clarity, and Glass Opacity across the whole weapon or an individual selected part, with instant per-slider or full resets.
 - Socket browser and kitbash snapping: inspect every `mod_*` socket, safely detach parts, and snap compatible attachments onto open or occupied sockets.
 
-<!-- IMAGE PLACEHOLDER: Blender Studio & Exploded View
-     Suggested shot: Blender 3D Viewport showing the Inspect Export sidebar alongside an exploded weapon or studio lookdev scene.
-     Save to: docs/images/blender-studio-overview.png
-     Uncomment the line below when ready:
-![Inspect Export sidebar and studio lighting in Blender](docs/images/blender-studio-overview.png)
--->
+| Optic Glass & Normal Detail | Windowed Magazine & Loaded Ammo |
+| :---: | :---: |
+| ![Transparent optic glass and normal detail in Blender](docs/images/blender-optic-glass.png) | ![Windowed PMAG with loaded .300 BLK rounds in Blender](docs/images/blender-magazine-ammo.jpg) |
+
+*(See [docs/blender-guide.md](docs/blender-guide.md) for the full sidebar panel and socket-snapping walkthrough.)*
 
 ---
 
@@ -70,6 +61,8 @@ Export any weapon or item directly from your in-game preview into a self-contain
 ## Configuration
 
 ### In-Game Settings (`F12` Configuration Manager)
+
+![In-game F12 Configuration Manager settings for Inspect Export](docs/images/config-manager.png)
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
@@ -125,7 +118,8 @@ See [docs/technical.md](docs/technical.md) for deployment targets, headless Blen
 
 ## License
 
-Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
+- SPT 5.0 client mod and C# core (`src/`, `tests/`): licensed under the MIT License. See [LICENSE](LICENSE).
+- Companion Blender extension (`blender/inspect_export/`): licensed under the GNU General Public License v3.0 or later as required for Blender extensions. See [blender/inspect_export/LICENSE](blender/inspect_export/LICENSE).
 
 ## How This Is Built
 

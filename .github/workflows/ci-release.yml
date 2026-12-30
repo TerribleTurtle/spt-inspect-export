@@ -1,0 +1,290 @@
+name: CI & Dual Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]*"
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      overwrite:
+        description: "Overwrite existing GitHub Release if version already exists"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ci-release-${{ ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/')) && 'release' || github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify Dual Packages (.NET 10 + Blender Extension)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "true"
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      zip_mod: ${{ steps.package.outputs.zip_mod }}
+      zip_blender: ${{ steps.package.outputs.zip_blender }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Cache NuGet Packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', 'NuGet.Config', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Syntax-Check Blender Extension Python Modules
+        run: python3 -m py_compile blender/inspect_export/*.py
+
+      - name: Build, Test & Verify Deterministic Dual Packages
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isReleaseTrigger = ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:GITHUB_REF -eq "refs/heads/main") -or
+                              ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF.StartsWith("refs/tags/"))
+
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF.StartsWith("refs/tags/")) {
+              $releaseTag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+              ./release.ps1 -PackageOnly -TagName $releaseTag -OutputDir dist
+          } else {
+              ./release.ps1 -PackageOnly -OutputDir dist
+          }
+
+          [xml]$project = Get-Content -LiteralPath "./src/InspectExport.Plugin/InspectExport.Plugin.csproj" -Raw -Encoding UTF8
+          $version = $project.SelectSingleNode("/Project/PropertyGroup/Version").InnerText.Trim()
+          $zipMod = "InspectExport-$version-spt5.0.zip"
+          $zipBlender = "inspect_export-$version.zip"
+
+          $hashMod1 = (Get-FileHash -LiteralPath "dist/$zipMod" -Algorithm SHA256).Hash
+          $hashBlender1 = (Get-FileHash -LiteralPath "dist/$zipBlender" -Algorithm SHA256).Hash
+
+          ./release.ps1 -PackageOnly -SkipTests -OutputDir dist-check
+          $hashMod2 = (Get-FileHash -LiteralPath "dist-check/$zipMod" -Algorithm SHA256).Hash
+          $hashBlender2 = (Get-FileHash -LiteralPath "dist-check/$zipBlender" -Algorithm SHA256).Hash
+          Remove-Item -LiteralPath "dist-check" -Recurse -Force
+
+          if ($hashMod1 -ne $hashMod2) {
+              throw "SPT 5.0 mod zip is not deterministic ($hashMod1 vs $hashMod2)."
+          }
+          if ($hashBlender1 -ne $hashBlender2) {
+              throw "Blender extension zip is not deterministic ($hashBlender1 vs $hashBlender2)."
+          }
+          Write-Host "Verified deterministic SHA-256 for both release archives."
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_mod=$zipMod" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_blender=$zipBlender" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          if (-not $isReleaseTrigger) {
+              Remove-Item -LiteralPath "dist" -Recurse -Force
+          }
+
+      - name: Upload Verified Dual Release Archives
+        if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: |
+            dist/${{ steps.package.outputs.zip_mod }}
+            dist/${{ steps.package.outputs.zip_blender }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish Dual GitHub Release
+    needs: build-and-test
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      tag: ${{ steps.publish.outputs.tag }}
+      version: ${{ steps.publish.outputs.version }}
+      zip_mod: ${{ steps.publish.outputs.zip_mod }}
+      zip_blender: ${{ steps.publish.outputs.zip_blender }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Verified Dual Release Archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release-package
+
+      - name: Check Version & Publish Dual Release
+        id: publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_OVERWRITE: ${{ inputs.overwrite }}
+          ARTIFACT_DIR: ${{ runner.temp }}/release-package
+          ZIP_MOD: ${{ needs.build-and-test.outputs.zip_mod }}
+          ZIP_BLENDER: ${{ needs.build-and-test.outputs.zip_blender }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Test-GitHubReleaseExists {
+              param(
+                  [Parameter(Mandatory = $true)][string]$Repository,
+                  [Parameter(Mandatory = $true)][string]$Tag
+              )
+              $encodedTag = [System.Uri]::EscapeDataString($Tag)
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = "Continue"
+              try {
+                  $output = (& gh @("api", "repos/$Repository/releases/tags/$encodedTag", "-i") 2>&1 | Out-String)
+                  $exitCode = $LASTEXITCODE
+              } finally {
+                  $ErrorActionPreference = $prevEap
+              }
+              if ($exitCode -eq 0) {
+                  return $true
+              }
+              if ($output -match '(?m)^HTTP/\S+\s+404\b|\(HTTP 404\)') {
+                  return $false
+              }
+              throw "gh api repos/$Repository/releases/tags/$encodedTag failed (exit $exitCode): $($output.Trim())"
+          }
+
+          $csprojPath = "./src/InspectExport.Plugin/InspectExport.Plugin.csproj"
+          [xml]$project = Get-Content -LiteralPath $csprojPath -Raw -Encoding UTF8
+          $version = $project.SelectSingleNode("/Project/PropertyGroup/Version").InnerText.Trim()
+
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF.StartsWith("refs/tags/")) {
+              $releaseTag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+              $normalizedTag = if ($releaseTag.StartsWith("v")) { $releaseTag.Substring(1) } else { $releaseTag }
+              if ($normalizedTag -cne $version) {
+                  throw "Pushed git tag '$releaseTag' does not match <Version> '$version' in $csprojPath."
+              }
+          } else {
+              $releaseTag = "v$version"
+          }
+
+          $expectedZipMod = "InspectExport-$version-spt5.0.zip"
+          $expectedZipBlender = "inspect_export-$version.zip"
+          if ($env:ZIP_MOD -cne $expectedZipMod) {
+              throw "Artifact zip name '$($env:ZIP_MOD)' does not match expected '$expectedZipMod'."
+          }
+          if ($env:ZIP_BLENDER -cne $expectedZipBlender) {
+              throw "Artifact zip name '$($env:ZIP_BLENDER)' does not match expected '$expectedZipBlender'."
+          }
+
+          $artifactZipMod = Join-Path $env:ARTIFACT_DIR $expectedZipMod
+          $artifactZipBlender = Join-Path $env:ARTIFACT_DIR $expectedZipBlender
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_mod=$expectedZipMod" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_blender=$expectedZipBlender" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $alternateTag = if ($releaseTag.StartsWith("v")) { $releaseTag.Substring(1) } else { "v$releaseTag" }
+          if (Test-GitHubReleaseExists -Repository $env:GITHUB_REPOSITORY -Tag $alternateTag) {
+              throw "Refusing to publish '$releaseTag': a GitHub Release already exists under alternate tag '$alternateTag'."
+          }
+
+          $releaseExists = Test-GitHubReleaseExists -Repository $env:GITHUB_REPOSITORY -Tag $releaseTag
+          if ($releaseExists -and $env:FORCE_OVERWRITE -ne "true") {
+              Write-Host "Release '$releaseTag' already exists and overwrite is not enabled. Skipping publish."
+              "published=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              exit 0
+          }
+
+          if ($releaseExists) {
+              ./release.ps1 -TagName $releaseTag -ZipPaths @($artifactZipMod, $artifactZipBlender) -Overwrite
+          } else {
+              ./release.ps1 -TagName $releaseTag -ZipPaths @($artifactZipMod, $artifactZipBlender)
+          }
+
+          "published=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  virustotal-scan:
+    name: VirusTotal Scan (SPT Mod + Blender Extension)
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check VT_API_KEY Secret
+        id: vt_key
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          if [ -n "$VT_API_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::VT_API_KEY secret is not configured; skipping VirusTotal scan."
+          fi
+
+      - name: Checkout Code
+        if: steps.vt_key.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Verified Dual Release Archives
+        if: steps.vt_key.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release-package
+
+      - name: VirusTotal Scan (Both Archives)
+        id: vt
+        if: steps.vt_key.outputs.configured == 'true'
+        uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5.0.0
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          update_release_body: false
+          files: |
+            ${{ runner.temp }}/release-package/${{ needs.release.outputs.zip_mod }}
+            ${{ runner.temp }}/release-package/${{ needs.release.outputs.zip_blender }}
+
+      - name: Append Canonical VirusTotal Links to Release Body
+        if: steps.vt_key.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          VT_ANALYSIS: ${{ steps.vt.outputs.analysis }}
+          ASSET_DIR: ${{ runner.temp }}/release-package
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./.github/scripts/update-vt-notes.ps1 `
+              -ReleaseTag $env:RELEASE_TAG `
+              -Repository $env:GITHUB_REPOSITORY `
+              -Analysis $env:VT_ANALYSIS `
+              -AssetDir $env:ASSET_DIR
