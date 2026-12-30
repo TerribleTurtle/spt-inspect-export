@@ -11,7 +11,6 @@ public sealed record ParsedBundleMesh(
     int VertexCount,
     int SubMeshCount,
     int FirstSubMeshIndexCount,
-    bool IsReadable,
     DecodedMeshData Geometry);
 
 /// <summary>
@@ -226,9 +225,9 @@ public static class UnityBundleMeshReader
         {
             long nOffset = (long)ReadUInt64BE(infoSpan, ref ip);
             long nSize = (long)ReadUInt64BE(infoSpan, ref ip);
-            uint nFlags = ReadUInt32BE(infoSpan, ref ip);
+            _ = ReadUInt32BE(infoSpan, ref ip); // flags
             string nName = ReadNullTerminatedAscii(infoSpan, ref ip);
-            nodes.Add(new BundleNode(nOffset, nSize, nFlags, nName));
+            nodes.Add(new BundleNode(nOffset, nSize, nName));
         }
 
         if ((flags & 0x200u) != 0)
@@ -577,7 +576,7 @@ public static class UnityBundleMeshReader
         DecodedMeshData decoded = VertexBufferDecoder.Decode(layout, vertexStreams, acc.IndexBuffer);
         int firstSubIdxCount = (int)acc.SubMeshes[0].IndexCount;
 
-        return new ParsedBundleMesh(acc.Name, acc.VertexCount, acc.SubMeshes.Count, firstSubIdxCount, acc.IsReadable, decoded);
+        return new ParsedBundleMesh(acc.Name, acc.VertexCount, acc.SubMeshes.Count, firstSubIdxCount, decoded);
     }
 
     private static void ReadNode(
@@ -755,7 +754,6 @@ public static class UnityBundleMeshReader
             default:
                 switch (name)
                 {
-                    case "m_IsReadable": acc.IsReadable = slice[0] != 0; break;
                     case "m_MeshCompression": acc.MeshCompression = slice[0]; break;
                     case "m_IndexFormat": acc.IndexFormat = BinaryPrimitives.ReadInt32LittleEndian(slice); break;
                 }
@@ -896,7 +894,7 @@ public static class UnityBundleMeshReader
         return v;
     }
 
-    private readonly record struct BundleNode(long Offset, long Size, uint Flags, string Name);
+    private readonly record struct BundleNode(long Offset, long Size, string Name);
 
     private sealed class TypeTreeNode(byte level, byte flags, string name, int byteSize, uint metaFlags)
     {
@@ -927,7 +925,6 @@ public static class UnityBundleMeshReader
     private sealed class MeshAccumulator
     {
         public string Name = string.Empty;
-        public bool IsReadable;
         public byte MeshCompression;
         public int IndexFormat;
         public byte[] IndexBuffer = [];

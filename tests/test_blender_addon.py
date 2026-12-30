@@ -16,11 +16,15 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Vector
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 BLENDER_PARENT = REPO_ROOT / "blender"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 if str(BLENDER_PARENT) not in sys.path:
     sys.path.insert(0, str(BLENDER_PARENT))
 
+from _blender_glb_helpers import assert_matrices_close  # noqa: E402
 import inspect_export  # noqa: E402
 from inspect_export import importer, inspection, lookdev, metadata, sockets  # noqa: E402
 
@@ -161,12 +165,6 @@ def test_wave_2_1_import_collection_and_socket_styling(ak_glb: Path, g3_glb: Pat
     assert ak_scope.type == "EMPTY" and ak_scope.hide_viewport is True
 
 
-def assert_matrices_close(label: str, expected: Matrix, actual: Matrix, tol: float = 1e-5) -> None:
-    max_diff = max(abs(expected[r][c] - actual[r][c]) for r in range(4) for c in range(4))
-    if max_diff > tol:
-        raise AssertionError(f"{label}: matrix mismatch (max_diff={max_diff:.6e} > {tol})\n{expected}\nvs\n{actual}")
-
-
 def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> None:
     reset_scene()
     g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
@@ -207,7 +205,7 @@ def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> 
     detached, msg = sockets.detach_attachment(bpy.context, sub_child)
     assert detached == sight_mesh, f"Expected sight_mesh, got {detached} ({msg})"
     assert sight_mesh.parent is None
-    assert_matrices_close("detached sight world", saved_sight_world, sight_mesh.matrix_world)
+    assert_matrices_close("detached sight world", saved_sight_world, sight_mesh.matrix_world, tol=1e-5)
     assert metadata.is_socket_occupied_live(sight_sock) is False
 
     # Live socket browser must immediately reflect mod_sight_rear unoccupied (ignoring stale extras['occupied']=True)
@@ -225,7 +223,9 @@ def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> 
     assert cloned is not None and cloned != mag_sock
     assert cloned.parent is None
     assert not metadata.is_mod_socket(cloned)
-    assert_matrices_close("cloned mesh socket world", mag_world, cloned.matrix_world)
+    assert not metadata.is_item_root_candidate(cloned)
+    assert cloned not in metadata.list_scene_item_roots(bpy.context)
+    assert_matrices_close("cloned mesh socket world", mag_world, cloned.matrix_world, tol=1e-5)
     assert mag_sock.parent is not None, "Original MESH socket must still remain intact after clone"
 
     # Snap detached sight onto AK-74N's empty mod_scope socket -> exact world match & Collection sync
@@ -233,9 +233,9 @@ def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> 
     ok, snap_msg = sockets.snap_attachment_to_socket(bpy.context, sight_mesh, ak_scope, swap_existing=False)
     assert ok, f"Expected snap success: {snap_msg}"
     assert sight_mesh.parent == ak_scope
-    assert_matrices_close("snapped matrix_parent_inverse", Matrix.Identity(4), sight_mesh.matrix_parent_inverse)
-    assert_matrices_close("snapped matrix_basis", Matrix.Identity(4), sight_mesh.matrix_basis)
-    assert_matrices_close("snapped world == target socket", ak_scope.matrix_world, sight_mesh.matrix_world)
+    assert_matrices_close("snapped matrix_parent_inverse", Matrix.Identity(4), sight_mesh.matrix_parent_inverse, tol=1e-5)
+    assert_matrices_close("snapped matrix_basis", Matrix.Identity(4), sight_mesh.matrix_basis, tol=1e-5)
+    assert_matrices_close("snapped world == target socket", ak_scope.matrix_world, sight_mesh.matrix_world, tol=1e-5)
     assert sight_mesh.users_collection[0] == ak_scope.users_collection[0]
     assert metadata.is_socket_occupied_live(ak_scope) is True
 
@@ -303,6 +303,30 @@ def test_wave_2_2_operator_guards_multiscene_and_stale_list(ak_glb: Path, g3_glb
     res_sel = bpy.ops.inspect_export.select_socket()
     assert "FINISHED" in res_sel
     assert ak_root.parent is None
+
+    # Excluding target_root's collection from active ViewLayer must not raise RuntimeError in _resolve_snap_attachment
+    g3_col = g3_root.users_collection[0]
+    g3_layer_col = next(
+        lc for lc in bpy.context.view_layer.layer_collection.children if lc.collection == g3_col
+    )
+    g3_empty_sock = next(
+        s for s in metadata.iter_item_sockets(g3_root)
+        if s.type == "EMPTY" and not metadata.is_socket_occupied_live(s)
+    )
+    loose_att = bpy.data.objects.new("loose_snap_attachment", None)
+    bpy.context.scene.collection.objects.link(loose_att)
+    g3_layer_col.exclude = True
+    bpy.context.view_layer.update()
+    try:
+        assert g3_root.name not in bpy.context.view_layer.objects
+        metadata.select_only_object(bpy.context, ak_root)
+        loose_att.select_set(True)
+        cand, err = sockets._resolve_snap_attachment(bpy.context, g3_empty_sock)
+        assert cand == loose_att and err == "", f"Expected loose_att candidate, got {cand!r}, err={err!r}"
+    finally:
+        g3_layer_col.exclude = False
+        bpy.context.view_layer.update()
+        bpy.data.objects.remove(loose_att, do_unlink=True)
 
 
 def _create_box_mesh_object(name: str, size: float, loc: Vector, mat: bpy.types.Material | None = None) -> bpy.types.Object:
@@ -468,15 +492,8 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     vis, _ = inspection.set_category_visibility(g3_root, "RETICLES", action="HIDE")
     assert vis is False and reticle_obj.hide_viewport is True
 
-    # 4. Empty Sockets: hides unoccupied EMPTY mod_aim_camera, leaves occupied mod_reciever visible
-    empty_socks = inspection.find_empty_socket_objects(g3_root)
-    assert any(metadata.strip_blender_dup_suffix(o.name) == "mod_aim_camera" for o in empty_socks)
-    assert all(metadata.strip_blender_dup_suffix(o.name) != "mod_reciever" for o in empty_socks)
-    vis, _ = inspection.set_category_visibility(g3_root, "EMPTY_SOCKETS", action="HIDE")
-    assert vis is False and all(o.hide_viewport for o in empty_socks)
-
     # Verify cached category lookup matches uncached results exactly
-    for cat_id in ("BASE_INTERNALS", "ATTACHMENTS", "GLASS", "RETICLES", "EMPTY_SOCKETS"):
+    for cat_id in ("BASE_INTERNALS", "ATTACHMENTS", "GLASS", "RETICLES"):
         assert inspection.get_cached_category_objects(g3_root, cat_id) == inspection.get_category_objects(g3_root, cat_id)
 
     # Show all meshes restores mesh visibility cleanly
@@ -574,7 +591,8 @@ def test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb: Path) -> Non
 
     summary_fast = lookdev.apply_render_preset(bpy.context, "FAST_PREVIEW")
     assert "1080p EEVEE" in summary_fast
-    assert bpy.context.scene.render.engine == "BLENDER_EEVEE"
+    assert bpy.context.scene.render.engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+    assert bpy.context.scene.render.engine == lookdev._resolve_eevee_engine_id(bpy.context.scene)
     assert bpy.context.scene.render.resolution_x == 1920
     assert bpy.context.scene.render.resolution_y == 1080
 
@@ -751,6 +769,53 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
     assert rec_mesh.material_slots[0].link == "DATA"
     assert lookdev.PROP_ORIG_PART_MATS not in rec_mesh
     assert not lookdev.has_modified_materials(g3_root)
+
+    # Whole-weapon (ITEM) per-slider reset must also restore unmodified PART-scope clones
+    bpy.context.scene.inspect_export.material_target_scope = "PART"
+    metadata.select_only_object(bpy.context, rec_mesh)
+    bpy.context.scene.inspect_export.weapon_roughness_mult = 0.55
+    assert rec_mesh.material_slots[0].material != weapon_mat
+    assert lookdev.PROP_ORIG_PART_MATS in rec_mesh
+    assert lookdev.has_modified_materials(g3_root) is True
+
+    lookdev.reset_single_material_property(g3_root, "ROUGHNESS", part_only=None)
+    assert rec_mesh.material_slots[0].material == weapon_mat
+    assert rec_mesh.material_slots[0].link == "DATA"
+    assert lookdev.PROP_ORIG_PART_MATS not in rec_mesh
+    assert not lookdev.has_modified_materials(g3_root)
+
+    # Detail Sharpness must never dirty or isolate normal-map-less weapon materials (ITEM or PART scope)
+    no_nm_mat = bpy.data.materials.new("test_weapon_no_normal_map")
+    no_nm_mat["inspectExport"] = {
+        "schemaVersion": 1,
+        "shaderName": "p0/Reflective/Bumped Specular SMap",
+        "renderQueue": 2000,
+    }
+    lookdev._ensure_node_tree(no_nm_mat)
+    no_nm_root = bpy.data.objects.new("test_no_nm_root", None)
+    no_nm_root["inspectExport"] = {
+        "schemaVersion": 1,
+        "coordSystem": "gltf-rh-mirror-x",
+        "templateId": "test_tpl",
+        "itemId": "test_item_no_nm",
+        "slotId": "",
+        "slotPath": "root",
+        "occupied": True,
+        "sourceRenderer": "None",
+    }
+    col.objects.link(no_nm_root)
+    no_nm_part_a = _create_box_mesh_object("no_nm_part_a", size=0.1, loc=Vector((0.0, 0.0, 0.0)), mat=no_nm_mat)
+    no_nm_part_b = _create_box_mesh_object("no_nm_part_b", size=0.1, loc=Vector((0.2, 0.0, 0.0)), mat=no_nm_mat)
+    for part_obj in (no_nm_part_a, no_nm_part_b):
+        col.objects.link(part_obj)
+        part_obj.parent = no_nm_root
+
+    assert lookdev.apply_detail_sharpness(no_nm_root, 1.8, part_only=None) == 0
+    assert lookdev.apply_detail_sharpness(no_nm_root, 1.8, part_only=no_nm_part_a) == 0
+    assert lookdev.PROP_ORIG_MAT not in no_nm_mat
+    assert lookdev.PROP_ORIG_PART_MATS not in no_nm_part_a
+    assert no_nm_part_a.material_slots[0].material == no_nm_mat
+    assert not lookdev.has_modified_materials(no_nm_root)
 
     bpy.context.scene.inspect_export.material_target_scope = "ITEM"
 

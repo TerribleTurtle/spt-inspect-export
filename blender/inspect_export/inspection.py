@@ -187,15 +187,6 @@ def find_reticle_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
     return result
 
 
-def find_empty_socket_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
-    """Unoccupied EMPTY mod_* socket nodes under root."""
-    return [
-        sock
-        for sock in metadata.iter_item_sockets(root)
-        if sock.type == "EMPTY" and not metadata.is_socket_occupied_live(sock)
-    ]
-
-
 _CATEGORY_NAME_CACHE: dict[tuple[str, int, int], dict[str, tuple[str, ...]]] = {}
 
 
@@ -234,7 +225,6 @@ def get_cached_category_objects(root: bpy.types.Object, category: str) -> list[b
             "ATTACHMENTS": tuple(o.name for o in find_attachment_meshes(root)),
             "GLASS": tuple(o.name for o in find_glass_objects(root)),
             "RETICLES": tuple(o.name for o in find_reticle_objects(root)),
-            "EMPTY_SOCKETS": tuple(o.name for o in find_empty_socket_objects(root)),
         }
         _CATEGORY_NAME_CACHE[cache_key] = entry
 
@@ -261,8 +251,6 @@ def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.type
         return find_glass_objects(root)
     if category == "RETICLES":
         return find_reticle_objects(root)
-    if category == "EMPTY_SOCKETS":
-        return find_empty_socket_objects(root)
     raise ValueError(f"Unknown visibility category: {category!r}")
 
 
@@ -289,8 +277,7 @@ def set_category_visibility(
 
     for obj in objs:
         obj.hide_viewport = not target_visible
-        if category != "EMPTY_SOCKETS":
-            obj.hide_render = not target_visible
+        obj.hide_render = not target_visible
 
     return (target_visible, len(objs))
 
@@ -515,7 +502,6 @@ class INSPECTEXPORT_OT_toggle_visibility(bpy.types.Operator):
             ("ATTACHMENTS", "Attachments", "Mounted mod_* attachment meshes"),
             ("GLASS", "Glass/Lenses", "Optic glass, DepthZwrite, and back-lens meshes"),
             ("RETICLES", "Reticles", "OpticSight and Collimator reticle meshes"),
-            ("EMPTY_SOCKETS", "Empty Sockets", "Unoccupied EMPTY mod_* sockets"),
         ),
         default="BASE_INTERNALS",
     )

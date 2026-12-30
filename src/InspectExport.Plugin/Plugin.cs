@@ -8,7 +8,7 @@ using SPTushonka.Reflection.Patching;
 
 namespace InspectExport.Plugin;
 
-[BepInPlugin("com.terribleturtle.inspectexport", PluginInfo.PLUGIN_NAME, PluginInfo.PLUGIN_VERSION)]
+[BepInPlugin(PluginInfo.PLUGIN_GUID, PluginInfo.PLUGIN_NAME, PluginInfo.PLUGIN_VERSION)]
 [BepInDependency("com.sptushonka.core", BepInDependency.DependencyFlags.HardDependency)]
 [BepInDependency("com.bepis.bepinex.configurationmanager", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("com.tyfon.uifixes", BepInDependency.DependencyFlags.SoftDependency)]

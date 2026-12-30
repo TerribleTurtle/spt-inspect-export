@@ -253,15 +253,18 @@ public static class GltfExportBuilder
                 mat.WithNormal(ImageBuilder.From(new MemoryImage(desc.NormalPng), $"{desc.Name}_normal"), desc.NormalScale);
             }
 
-            Vector3 emissiveFactor = desc.EmissiveFactor ?? Vector3.Zero;
             if (desc.EmissivePng is not null)
             {
-                mat.WithEmissive(
-                    ImageBuilder.From(new MemoryImage(desc.EmissivePng), $"{desc.Name}_emissive"),
-                    emissiveFactor == Vector3.Zero ? Vector3.One : emissiveFactor,
-                    1f);
+                Vector3 emissiveFactor = desc.EmissiveFactor ?? Vector3.One;
+                if (emissiveFactor != Vector3.Zero)
+                {
+                    mat.WithEmissive(
+                        ImageBuilder.From(new MemoryImage(desc.EmissivePng), $"{desc.Name}_emissive"),
+                        emissiveFactor,
+                        1f);
+                }
             }
-            else if (emissiveFactor != Vector3.Zero)
+            else if (desc.EmissiveFactor is Vector3 emissiveFactor && emissiveFactor != Vector3.Zero)
             {
                 mat.WithEmissive(emissiveFactor, 1f);
             }

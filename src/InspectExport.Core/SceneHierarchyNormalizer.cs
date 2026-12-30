@@ -234,7 +234,7 @@ public static class SceneHierarchyNormalizer
                 Children = flattenedGrandchildren is { Count: > 0 } ? flattenedGrandchildren : null,
             };
 
-            if (CanCollapseWrapper(updatedChild) && TryPromoteChildren(updatedChild, out List<ExportNodeDescriptor> promoted))
+            if (CanCollapseWrapper(updatedChild) && TryPromoteChildren(updatedChild.UnityLocalTransform, updatedChild.Children!, out List<ExportNodeDescriptor> promoted))
             {
                 result.AddRange(promoted);
             }
@@ -267,18 +267,16 @@ public static class SceneHierarchyNormalizer
         return IsBoilerplateWrapperName(node.Name);
     }
 
-    private static bool TryPromoteChildren(ExportNodeDescriptor wrapper, out List<ExportNodeDescriptor> promoted)
+    private static bool TryPromoteChildren(
+        LocalTransform wrapperTransform,
+        IReadOnlyList<ExportNodeDescriptor> children,
+        out List<ExportNodeDescriptor> promoted)
     {
         promoted = [];
-        if (wrapper.Children is null || wrapper.Children.Count == 0)
-        {
-            return false;
-        }
+        Matrix4x4 wrapperMatrix = CoordTransform.ComposeMatrix(wrapperTransform);
+        var list = new List<ExportNodeDescriptor>(children.Count);
 
-        Matrix4x4 wrapperMatrix = CoordTransform.ComposeMatrix(wrapper.UnityLocalTransform);
-        var list = new List<ExportNodeDescriptor>(wrapper.Children.Count);
-
-        foreach (ExportNodeDescriptor child in wrapper.Children)
+        foreach (ExportNodeDescriptor child in children)
         {
             // Row-vector composition: p_parent = p_local * M_child * M_wrapper
             Matrix4x4 combined = CoordTransform.ComposeMatrix(child.UnityLocalTransform) * wrapperMatrix;
@@ -421,7 +419,7 @@ public static class SceneHierarchyNormalizer
 
             if (child.Mesh is not null)
             {
-                (float Diagonal, int VertexCount) metric = MeasureDirectMesh(child);
+                (float Diagonal, int VertexCount) metric = MeasureDirectMesh(child.Mesh, child.UnityLocalTransform);
                 if (primaryIndex < 0 || IsBetterPrimary(metric, bestMetric))
                 {
                     primaryIndex = i;
@@ -506,20 +504,15 @@ public static class SceneHierarchyNormalizer
         return container with { Children = keptTopLevel };
     }
 
-    private static (float Diagonal, int VertexCount) MeasureDirectMesh(ExportNodeDescriptor node)
+    private static (float Diagonal, int VertexCount) MeasureDirectMesh(ExportMeshDescriptor mesh, LocalTransform localTransform)
     {
-        if (node.Mesh is null)
-        {
-            return (0f, 0);
-        }
-
-        Vector3[] positions = node.Mesh.Geometry.Positions;
+        Vector3[] positions = mesh.Geometry.Positions;
         if (positions.Length == 0)
         {
             return (0f, 0);
         }
 
-        Matrix4x4 localMatrix = CoordTransform.ComposeMatrix(node.UnityLocalTransform);
+        Matrix4x4 localMatrix = CoordTransform.ComposeMatrix(localTransform);
         var min = new Vector3(float.PositiveInfinity);
         var max = new Vector3(float.NegativeInfinity);
         bool hasFinite = false;

@@ -48,7 +48,6 @@ public class UnityBundleMeshReaderTests
         Assert.Equal(3, mesh.VertexCount);
         Assert.Equal(1, mesh.SubMeshCount);
         Assert.Equal(3, mesh.FirstSubMeshIndexCount);
-        Assert.False(mesh.IsReadable);
         Assert.Equal(new Vector3(1f, 0f, 0f), mesh.Geometry.Positions[1]);
         Assert.NotNull(mesh.Geometry.Normals);
         Assert.Equal(1f, mesh.Geometry.Normals![0].Z, precision: 3);

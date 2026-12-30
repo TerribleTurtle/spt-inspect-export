@@ -9,7 +9,6 @@ namespace InspectExport.Plugin.Extraction;
 
 internal sealed record CollectedSceneResult(
     ExportSceneDescriptor Scene,
-    int ExportedNodeCount,
     int ExportedMeshCount,
     int OccupiedSocketCount,
     int EmptySocketCount,
@@ -28,7 +27,6 @@ internal sealed class HierarchyCollector(
     private readonly TextureExtractor _textureExtractor = textureExtractor;
     private readonly bool _includeEmptySockets = includeEmptySockets;
 
-    private int _nodeCount;
     private int _meshCount;
     private int _occupiedSockets;
     private int _emptySockets;
@@ -71,7 +69,6 @@ internal sealed class HierarchyCollector(
 
         return new CollectedSceneResult(
             Scene: scene,
-            ExportedNodeCount: _nodeCount,
             ExportedMeshCount: _meshCount,
             OccupiedSocketCount: _occupiedSockets,
             EmptySocketCount: _emptySockets,
@@ -193,7 +190,6 @@ internal sealed class HierarchyCollector(
                 SourceRenderer: sourceRenderer);
         }
 
-        _nodeCount++;
         if (meshDescriptor is not null)
         {
             _meshCount++;
@@ -232,7 +228,8 @@ internal sealed class HierarchyCollector(
             }
 
             DecodedMeshData remapped = RemapSubMeshMaterials(decoded, smr.sharedMaterials);
-            return (new ExportMeshDescriptor(smr.sharedMesh?.name ?? go.name, remapped), "SkinnedMeshRenderer");
+            string meshName = (smr.sharedMesh != null ? smr.sharedMesh.name : null) ?? go.name;
+            return (new ExportMeshDescriptor(meshName, remapped), "SkinnedMeshRenderer");
         }
 
         MeshRenderer? mr = go.GetComponent<MeshRenderer>();
@@ -257,7 +254,8 @@ internal sealed class HierarchyCollector(
             }
 
             DecodedMeshData remapped = RemapSubMeshMaterials(decoded, mr.sharedMaterials);
-            return (new ExportMeshDescriptor(mf.sharedMesh?.name ?? go.name, remapped), "MeshRenderer");
+            string meshName = (mf.sharedMesh != null ? mf.sharedMesh.name : null) ?? go.name;
+            return (new ExportMeshDescriptor(meshName, remapped), "MeshRenderer");
         }
 
         return (null, "None");
@@ -307,7 +305,7 @@ internal sealed class HierarchyCollector(
             for (int i = 0; i < mats.Length; i++)
             {
                 Material? m = mats[i];
-                matInfos.Add((m?.name, m?.shader?.name));
+                matInfos.Add((m != null ? m.name : null, m != null && m.shader != null ? m.shader.name : null));
             }
 
             string? meshName = null;

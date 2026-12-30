@@ -86,11 +86,11 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 Directory.CreateDirectory(dir);
             }
 
-            string tempPath = outputPath + ".tmp";
+            string tempPath = $"{outputPath}.{Guid.NewGuid():N}.tmp";
             try
             {
                 File.WriteAllBytes(tempPath, glbBytes);
-                File.Move(tempPath, outputPath, overwrite: true);
+                File.Move(tempPath, outputPath, overwrite: ExportConfig.OverwriteExisting.Value);
             }
             catch
             {
@@ -181,19 +181,32 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
         return SanitizeFileName(raw);
     }
 
-    private static string ResolveOutputPath(string safeName)
+    private static string ResolveExportDirectory()
     {
         string dir = ExportConfig.ExportDirectory.Value;
-        if (string.IsNullOrWhiteSpace(dir))
+        return string.IsNullOrWhiteSpace(dir)
+            ? ExportConfig.ResolveDefaultExportDirectory()
+            : dir;
+    }
+
+    private static string ResolveOutputPath(string safeName)
+    {
+        string dir = ResolveExportDirectory();
+        if (ExportConfig.OverwriteExisting.Value)
         {
-            dir = ExportConfig.ResolveDefaultExportDirectory();
+            return Path.Combine(dir, $"{safeName}.glb");
         }
 
-        string fileName = ExportConfig.OverwriteExisting.Value
-            ? $"{safeName}.glb"
-            : $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.glb";
+        string stem = $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}";
+        string candidate = Path.Combine(dir, $"{stem}.glb");
+        int suffix = 2;
+        while (File.Exists(candidate))
+        {
+            candidate = Path.Combine(dir, $"{stem}_{suffix}.glb");
+            suffix++;
+        }
 
-        return Path.Combine(dir, fileName);
+        return candidate;
     }
 
     private static string SanitizeFileName(string name)
@@ -213,12 +226,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
     {
         try
         {
-            string dir = ExportConfig.ExportDirectory.Value;
-            if (string.IsNullOrWhiteSpace(dir))
-            {
-                dir = ExportConfig.ResolveDefaultExportDirectory();
-            }
-
+            string dir = ResolveExportDirectory();
             Directory.CreateDirectory(dir);
             string logPath = Path.Combine(dir, "last_error.log");
             File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}]\n{details}\n", Encoding.UTF8);
@@ -233,14 +241,10 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
     {
         try
         {
-            string dir = ExportConfig.ExportDirectory.Value;
-            if (!string.IsNullOrWhiteSpace(dir))
+            string logPath = Path.Combine(ResolveExportDirectory(), "last_error.log");
+            if (File.Exists(logPath))
             {
-                string logPath = Path.Combine(dir, "last_error.log");
-                if (File.Exists(logPath))
-                {
-                    File.Delete(logPath);
-                }
+                File.Delete(logPath);
             }
         }
         catch (Exception)

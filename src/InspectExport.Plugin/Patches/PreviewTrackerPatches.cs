@@ -14,7 +14,7 @@ internal static class PreviewTracker
 {
     private static readonly List<WeaponPreview> ActiveOrder = [];
 
-    public static void MarkActive(WeaponPreview? preview)
+    private static void MarkActive(WeaponPreview? preview)
     {
         if (preview == null)
         {
@@ -33,7 +33,7 @@ internal static class PreviewTracker
         ActiveOrder.Add(preview);
     }
 
-    public static void MarkInactive(WeaponPreview? preview)
+    private static void MarkInactive(WeaponPreview? preview)
     {
         for (int i = ActiveOrder.Count - 1; i >= 0; i--)
         {

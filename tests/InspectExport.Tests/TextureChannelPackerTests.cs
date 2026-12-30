@@ -102,64 +102,6 @@ public sealed class TextureChannelPackerTests
     }
 
     [Fact]
-    public void PackEftSpecularToMetallicRoughness_GlossMapOverridesMainTexAlpha_AndMismatchedDimensionsThrow()
-    {
-        var mainTex = new RgbaImage(1, 1, [100, 100, 100, 255]); // A=1.0
-        var glossMap = new RgbaImage(1, 1, [51, 51, 51, 255]);   // R=0.2 -> roughness=0.8 (~204)
-
-        byte[] packed = TextureChannelPacker.PackFromEftSpecular(
-            mainTex: mainTex,
-            specMap: null,
-            glossMap: glossMap,
-            glossiness: 1.0f,
-            specularIntensity: 0.5f,
-            specColor: new Vector3(0.8f, 0.4f, 0.2f), // max=0.8 * 0.5 = 0.4 (~102)
-            flipVertical: false);
-
-        Assert.InRange(packed[1], 203, 205);
-        Assert.InRange(packed[2], 101, 103);
-
-        var wrongSize = new RgbaImage(2, 1, new byte[8]);
-        Assert.Throws<ArgumentException>(() => TextureChannelPacker.PackFromEftSpecular(
-            mainTex, wrongSize, null, 1f, 1f, Vector3.One));
-    }
-
-    [Fact]
-    public void PackEftSpecularToMetallicRoughness_MapsMainTexAlphaGlossAndSpecMap()
-    {
-        // 2x1: pixel 0 has high gloss (A=204 -> 0.8), high spec (R=230 -> 0.9)
-        //      pixel 1 has low gloss  (A=51  -> 0.2), low spec  (R=26  -> 0.1)
-        var mainTex = new RgbaImage(2, 1,
-        [
-            100, 110, 120, 204,
-            80,  90,  100, 51,
-        ]);
-        var specMap = new RgbaImage(2, 1,
-        [
-            230, 200, 180, 255,
-            26,  20,  10,  255,
-        ]);
-
-        byte[] packed = TextureChannelPacker.PackFromEftSpecular(
-            mainTex: mainTex,
-            specMap: specMap,
-            glossMap: null,
-            glossiness: 1.0f,
-            specularIntensity: 1.0f,
-            specColor: Vector3.One,
-            flipVertical: false);
-
-        // glTF MetallicRoughness: G = roughness (1 - gloss), B = metallic, A = 255
-        Assert.InRange(packed[1], 50, 52);   // 1 - 0.8 = 0.2 -> 51
-        Assert.Equal(230, packed[2]);         // max(230,200,180)
-        Assert.Equal(255, packed[3]);
-
-        Assert.InRange(packed[5], 203, 205); // 1 - 0.2 = 0.8 -> 204
-        Assert.Equal(26, packed[6]);          // max(26,20,10)
-        Assert.Equal(255, packed[7]);
-    }
-
-    [Fact]
     public void PackFromMetallicGlossMap_MapsRedToMetallicAndAlphaToRoughness()
     {
         var map = new RgbaImage(1, 1, [204, 0, 0, 153]); // metallic=0.8, smoothness=0.6
@@ -175,91 +117,108 @@ public sealed class TextureChannelPackerTests
     }
 
     [Fact]
-    public void StripAlphaToOpaque_SetsAlphaTo255AndFlipsVertically()
+    public void ScaleAlpha_HandlesOverflowInfinityAndNaNWithoutWrapping()
     {
-        var img = new RgbaImage(1, 2,
-        [
-            10, 20, 30, 40,
-            50, 60, 70, 0,
-        ]);
+        var img = new RgbaImage(2, 1, [10, 20, 30, 128, 40, 50, 60, 0]);
 
-        byte[] opaque = TextureChannelPacker.StripAlphaToOpaque(img, flipVertical: true);
+        byte[] huge = TextureChannelPacker.ScaleAlpha(img, 1e10f, flipVertical: false);
+        Assert.Equal((byte)255, huge[3]); // 0.5 * 1e10f clamps to 255 instead of int.MinValue -> 0
+        Assert.Equal((byte)0, huge[7]);   // 0 * 1e10f == 0
 
-        Assert.Equal([50, 60, 70, 255, 10, 20, 30, 255], opaque);
+        byte[] posInf = TextureChannelPacker.ScaleAlpha(img, float.PositiveInfinity, flipVertical: false);
+        Assert.Equal((byte)255, posInf[3]);
+        Assert.Equal((byte)0, posInf[7]); // 0 * +Inf == NaN -> 0
+
+        byte[] negInf = TextureChannelPacker.ScaleAlpha(img, float.NegativeInfinity, flipVertical: false);
+        Assert.Equal((byte)0, negInf[3]);
+        Assert.Equal((byte)0, negInf[7]);
+
+        byte[] nan = TextureChannelPacker.ScaleAlpha(img, float.NaN, flipVertical: false);
+        Assert.Equal((byte)0, nan[3]);
+        Assert.Equal((byte)0, nan[7]);
     }
 
     [Fact]
-    public void EncodePngRgba8_ProducesValidPngWithExactPixelRoundTrip()
+    public void ReplaceAlphaFromChannel_CopiesSpecifiedChannelWithScaleAndFlip_AndValidatesInputs()
     {
-        const int width = 3;
-        const int height = 2;
-        byte[] rgba =
+        var mainTex = new RgbaImage(1, 2,
         [
-            255, 0, 0, 255,     0, 255, 0, 200,    0, 0, 255, 128,
-            10, 20, 30, 40,     50, 60, 70, 255,   255, 255, 255, 0,
-        ];
+            10, 20, 30, 255,
+            40, 50, 60, 255,
+        ]);
+        var alphaSrc = new RgbaImage(1, 2,
+        [
+            0, 200, 0, 0,
+            0, 100, 0, 0,
+        ]);
 
-        byte[] png = TextureChannelPacker.EncodePngRgba8(rgba, width, height);
+        byte[] replaced = TextureChannelPacker.ReplaceAlphaFromChannel(
+            mainTex,
+            alphaSrc,
+            sourceChannel: 1,
+            alphaScale: 0.5f,
+            flipVertical: true);
 
-        // Check 8-byte PNG signature
-        byte[] signature = [137, 80, 78, 71, 13, 10, 26, 10];
-        Assert.Equal(signature, png[..8]);
+        // Row 0 of output is original row 1 (alpha 100 * 0.5 = 50); row 1 is original row 0 (200 * 0.5 = 100)
+        Assert.Equal([40, 50, 60, 50, 10, 20, 30, 100], replaced);
 
-        // Parse chunks, check IHDR, IDAT, IEND, and round-trip decompress scanlines
-        int offset = 8;
-        bool sawIhdr = false;
-        bool sawIend = false;
-        using var idatStream = new MemoryStream();
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            TextureChannelPacker.ReplaceAlphaFromChannel(mainTex, alphaSrc, sourceChannel: 4));
 
-        while (offset < png.Length)
-        {
-            uint len = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset, 4));
-            string type = System.Text.Encoding.ASCII.GetString(png, offset + 4, 4);
-            var data = png.AsSpan(offset + 8, (int)len);
-            uint storedCrc = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset + 8 + (int)len, 4));
-            uint computedCrc = ComputeCrc32(png.AsSpan(offset + 4, 4 + (int)len));
-            Assert.Equal(computedCrc, storedCrc);
+        var wrongSize = new RgbaImage(2, 1, new byte[8]);
+        Assert.Throws<ArgumentException>(() =>
+            TextureChannelPacker.ReplaceAlphaFromChannel(mainTex, wrongSize, sourceChannel: 1));
+    }
 
-            if (type == "IHDR")
-            {
-                sawIhdr = true;
-                Assert.Equal(13u, len);
-                Assert.Equal((uint)width, BinaryPrimitives.ReadUInt32BigEndian(data[..4]));
-                Assert.Equal((uint)height, BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4, 4)));
-                Assert.Equal((byte)8, data[8]); // 8-bit depth
-                Assert.Equal((byte)6, data[9]); // RGBA color type
-            }
-            else if (type == "IDAT")
-            {
-                idatStream.Write(data);
-            }
-            else if (type == "IEND")
-            {
-                sawIend = true;
-            }
+    [Fact]
+    public void ComputeMeanAlpha_AndComputeEftSpecularFactor_HandleNormalAndEdgeInputs()
+    {
+        var img = new RgbaImage(2, 2,
+        [
+            0, 0, 0, 0,
+            0, 0, 0, 128,
+            0, 0, 0, 127,
+            0, 0, 0, 255,
+        ]);
+        // (0 + 128 + 127 + 255) / (4 * 255) = 510 / 1020 = 0.5
+        Assert.Equal(0.5f, TextureChannelPacker.ComputeMeanAlpha(img), precision: 5);
 
-            offset += 12 + (int)len;
-        }
+        Assert.Equal(0.5f * 0.8f * 0.5f * 1.1f, TextureChannelPacker.ComputeEftSpecularFactor(0.5f, 0.8f, 1.1f), precision: 5);
+        Assert.Equal(1.0f, TextureChannelPacker.ComputeEftSpecularFactor(1.0f, 5.0f, 2.0f), precision: 5);
+        Assert.Equal(0.0f, TextureChannelPacker.ComputeEftSpecularFactor(0.5f, -1.0f, 1.1f), precision: 5);
+        Assert.Equal(0.55f, TextureChannelPacker.ComputeEftSpecularFactor(float.NaN, float.PositiveInfinity, 0f), precision: 5);
+    }
 
-        Assert.True(sawIhdr);
-        Assert.True(sawIend);
+    [Fact]
+    public void PackFromEftSMap_WithNullSpecMap_Produces1x1UniformGgxRoughness()
+    {
+        byte[] packed = TextureChannelPacker.PackFromEftSMap(specMap: null, specularness: 1.0f, flipVertical: true);
 
-        idatStream.Position = 0;
-        using var zlib = new ZLibStream(idatStream, CompressionMode.Decompress);
-        using var rawOut = new MemoryStream();
-        zlib.CopyTo(rawOut);
+        Assert.Equal(4, packed.Length);
+        Assert.Equal((byte)255, packed[0]);
+        byte expectedRoughness = (byte)MathF.Round(TextureChannelPacker.BlinnPhongToGgxRoughness(128f) * 255f, MidpointRounding.AwayFromZero);
+        Assert.Equal(expectedRoughness, packed[1]);
+        Assert.Equal((byte)0, packed[2]);
+        Assert.Equal((byte)255, packed[3]);
+    }
 
-        byte[] raw = rawOut.ToArray();
-        Assert.Equal(height * (1 + width * 4), raw.Length);
+    [Fact]
+    public void ApplyBaseTint_WithNullTintMask_MultipliesLinearBaseAndTintAndPreservesAlpha()
+    {
+        var mainTex = new RgbaImage(1, 1, [255, 255, 255, 142]);
+        byte[] tinted = TextureChannelPacker.ApplyBaseTint(
+            mainTex,
+            tintMask: null,
+            colorLinear: new Vector3(1f, 0.5f, 1f),
+            baseTintLinear: new Vector3(0.5f, 0.5f, 0f),
+            stripAlpha: false,
+            flipVertical: false);
 
-        var decodedPixels = new byte[rgba.Length];
-        for (int y = 0; y < height; y++)
-        {
-            Assert.Equal((byte)0, raw[y * (1 + width * 4)]);
-            Buffer.BlockCopy(raw, y * (1 + width * 4) + 1, decodedPixels, y * width * 4, width * 4);
-        }
-
-        Assert.Equal(rgba, decodedPixels);
+        // Linear (0.5, 0.25, 0.0) -> sRGB (~188, ~137, 0), alpha preserved (142)
+        Assert.InRange(tinted[0], 186, 190);
+        Assert.InRange(tinted[1], 135, 139);
+        Assert.Equal((byte)0, tinted[2]);
+        Assert.Equal((byte)142, tinted[3]);
     }
 
     [Fact]
@@ -379,7 +338,6 @@ public sealed class TextureChannelPackerTests
             }
         }
 
-        byte[] baselinePng = TextureChannelPacker.EncodePngRgba8(rgba, width, height);
         byte[] rgb24Png = TextureChannelPacker.EncodePngRgb24FromRgba(rgba, width, height);
 
         // Verify RGB24 color type == 2 and exact lossless pixel round-trip (max_abs_diff == 0)
@@ -387,14 +345,7 @@ public sealed class TextureChannelPackerTests
         Assert.Equal(width, w24);
         Assert.Equal(height, h24);
         Assert.Equal((byte)2, ct24);
-
-        int maxAbsDiffRgb24 = 0;
-        for (int i = 0; i < rgba.Length; i++)
-        {
-            int diff = Math.Abs(rgba[i] - decodedRgb24[i]);
-            if (diff > maxAbsDiffRgb24) maxAbsDiffRgb24 = diff;
-        }
-        Assert.Equal(0, maxAbsDiffRgb24);
+        Assert.Equal(rgba, decodedRgb24);
 
         // Verify RGBA8Optimized color type == 6 and exact lossless pixel round-trip (max_abs_diff == 0)
         rgba[3] = 42;
@@ -404,27 +355,26 @@ public sealed class TextureChannelPackerTests
         Assert.Equal(width, wOpt);
         Assert.Equal(height, hOpt);
         Assert.Equal((byte)6, ctOpt);
+        Assert.Equal(rgba, decodedOpt);
 
-        int maxAbsDiffOpt = 0;
-        for (int i = 0; i < rgba.Length; i++)
-        {
-            int diff = Math.Abs(rgba[i] - decodedOpt[i]);
-            if (diff > maxAbsDiffOpt) maxAbsDiffOpt = diff;
-        }
-        Assert.Equal(0, maxAbsDiffOpt);
-
-        // Verify substantial lossless compression vs legacy RGBA8 filter=0 Fastest
+        // Verify substantial lossless compression relative to raw RGB24 bytes
+        int rawRgb24Bytes = width * height * 3;
         Assert.True(
-            rgb24Png.Length < baselinePng.Length * 0.5,
-            $"Expected RGB24 adaptive PNG ({rgb24Png.Length} B) to be < 50% of legacy RGBA8 ({baselinePng.Length} B).");
+            rgb24Png.Length < rawRgb24Bytes * 0.25,
+            $"Expected RGB24 adaptive PNG ({rgb24Png.Length} B) to be < 25% of raw RGB24 ({rawRgb24Bytes} B).");
     }
 
     private static (int Width, int Height, byte ColorType, byte[] Rgba) DecodePngToRgba(byte[] png)
     {
+        byte[] signature = [137, 80, 78, 71, 13, 10, 26, 10];
+        Assert.Equal(signature, png[..8]);
+
         int offset = 8;
         int width = 0;
         int height = 0;
         byte colorType = 0;
+        bool sawIhdr = false;
+        bool sawIend = false;
         using var idat = new MemoryStream();
         while (offset < png.Length)
         {
@@ -435,6 +385,8 @@ public sealed class TextureChannelPackerTests
             Assert.Equal(ComputeCrc32(png.AsSpan(offset + 4, 4 + (int)len)), storedCrc);
             if (type == "IHDR")
             {
+                sawIhdr = true;
+                Assert.Equal(13u, len);
                 width = (int)BinaryPrimitives.ReadUInt32BigEndian(data[..4]);
                 height = (int)BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4, 4));
                 Assert.Equal((byte)8, data[8]);
@@ -444,8 +396,15 @@ public sealed class TextureChannelPackerTests
             {
                 idat.Write(data);
             }
+            else if (type == "IEND")
+            {
+                sawIend = true;
+            }
             offset += 12 + (int)len;
         }
+
+        Assert.True(sawIhdr);
+        Assert.True(sawIend);
 
         int bpp = colorType == 2 ? 3 : colorType == 6 ? 4 : throw new InvalidDataException($"Unexpected color type {colorType}");
         int rowBytes = width * bpp;

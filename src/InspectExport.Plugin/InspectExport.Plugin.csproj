@@ -2,6 +2,7 @@
   <PropertyGroup>
     <RootNamespace>InspectExport.Plugin</RootNamespace>
     <AssemblyName>InspectExport.Plugin</AssemblyName>
+    <BepInExPluginGuid>com.terribleturtle.inspectexport</BepInExPluginGuid>
     <Version>0.1.0</Version>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -26,27 +27,39 @@
   </ItemGroup>
 
   <Target Name="ValidateSptPath" BeforeTargets="ResolveAssemblyReferences">
-    <Error Condition="'$(SPTPath)' == '' or !Exists('$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll')"
-           Text="SPTPath is not set or invalid ('$(SPTPath)'). Set SPT_PATH env var or create an untracked InspectExport.Plugin.csproj.user defining &lt;SPTPath&gt;." />
+    <Error Condition="'$(SPTPath)' == ''"
+           Text="SPTPath is not set. Set SPT_PATH env var or create an untracked InspectExport.Plugin.csproj.user defining &lt;SPTPath&gt;." />
+    <ItemGroup>
+      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Common.dll" />
+      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" />
+      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\ConfigurationManager.dll" />
+      <_RequiredSptDlls Include="$(SPTPath)\BepInEx\plugins\sptushonka\ConfigurationManager\BepInEx.KeyboardShortcut.dll" />
+      <_MissingSptDlls Include="@(_RequiredSptDlls)" Condition="!Exists('%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_MissingSptDlls)' != ''"
+           Text="SPTPath ('$(SPTPath)') is missing required SPT assemblies: @(_MissingSptDlls, ', '). Set SPT_PATH env var or update InspectExport.Plugin.csproj.user." />
   </Target>
 
-  <Target Name="DeployToSpt" DependsOnTargets="Build">
+  <Target Name="ResolveInspectExportPayload" DependsOnTargets="Build">
+    <ItemGroup>
+      <InspectExportPayloadFiles Include="$(OutputPath)InspectExport.Plugin.dll" />
+      <InspectExportPayloadFiles Include="$(OutputPath)InspectExport.Core.dll" />
+      <InspectExportPayloadFiles Include="$(OutputPath)SharpGLTF.Core.dll" />
+      <InspectExportPayloadFiles Include="$(OutputPath)SharpGLTF.Runtime.dll" />
+      <InspectExportPayloadFiles Include="$(OutputPath)SharpGLTF.Toolkit.dll" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="DeployToSpt" DependsOnTargets="ResolveInspectExportPayload">
     <PropertyGroup>
       <_DeployDir>$(SPTPath)\BepInEx\plugins\InspectExport</_DeployDir>
     </PropertyGroup>
-    <ItemGroup>
-      <_DeployFiles Include="$(OutputPath)InspectExport.Plugin.dll" />
-      <_DeployFiles Include="$(OutputPath)InspectExport.Core.dll" />
-      <_DeployFiles Include="$(OutputPath)SharpGLTF.Core.dll" />
-      <_DeployFiles Include="$(OutputPath)SharpGLTF.Runtime.dll" />
-      <_DeployFiles Include="$(OutputPath)SharpGLTF.Toolkit.dll" />
-    </ItemGroup>
     <MakeDir Directories="$(_DeployDir)" />
-    <Copy SourceFiles="@(_DeployFiles)" DestinationFolder="$(_DeployDir)" SkipUnchangedFiles="false" />
+    <Copy SourceFiles="@(InspectExportPayloadFiles)" DestinationFolder="$(_DeployDir)" SkipUnchangedFiles="false" />
     <Message Importance="High" Text="Deployed InspectExport to $(_DeployDir)" />
   </Target>
 
-  <Target Name="PackRelease" DependsOnTargets="Build">
+  <Target Name="PackRelease" DependsOnTargets="ResolveInspectExportPayload">
     <PropertyGroup>
       <_ReleaseStageDir>$(IntermediateOutputPath)release-stage</_ReleaseStageDir>
       <_ReleasePluginDir>$(_ReleaseStageDir)\BepInEx\plugins\InspectExport</_ReleasePluginDir>
@@ -55,11 +68,7 @@
       <_RepoLicensePath>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\LICENSE'))</_RepoLicensePath>
     </PropertyGroup>
     <ItemGroup>
-      <_ReleaseFiles Include="$(OutputPath)InspectExport.Plugin.dll" />
-      <_ReleaseFiles Include="$(OutputPath)InspectExport.Core.dll" />
-      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Core.dll" />
-      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Runtime.dll" />
-      <_ReleaseFiles Include="$(OutputPath)SharpGLTF.Toolkit.dll" />
+      <_ReleaseFiles Include="@(InspectExportPayloadFiles)" />
       <_ReleaseFiles Include="$(_RepoLicensePath)" Condition="Exists('$(_RepoLicensePath)')" />
     </ItemGroup>
     <RemoveDir Directories="$(_ReleaseStageDir)" />

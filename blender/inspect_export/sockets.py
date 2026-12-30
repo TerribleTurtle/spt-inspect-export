@@ -149,7 +149,7 @@ def _clone_mesh_socket_safely(
                 "templateId": metadata.get_extra_str(orig_extras, "templateId"),
                 "itemId": metadata.get_extra_str(orig_extras, "itemId"),
                 "slotId": "",
-                "slotPath": "",
+                "slotPath": "detached",
                 "occupied": True,
                 "sourceRenderer": metadata.get_extra_str(orig_extras, "sourceRenderer", "MeshRenderer"),
             }
@@ -229,7 +229,11 @@ def _resolve_snap_attachment(
 
     active = context.active_object
     target_root = metadata.resolve_item_root(target_socket)
-    target_root_selected = target_root is not None and target_root.select_get()
+    target_root_selected = (
+        target_root is not None
+        and target_root.name in context.view_layer.objects
+        and target_root.select_get()
+    )
     candidates: list[bpy.types.Object] = []
     for obj in context.selected_objects:
         if obj == active or obj == target_socket or obj == target_root:

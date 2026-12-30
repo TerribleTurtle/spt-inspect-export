@@ -21,7 +21,6 @@ from __future__ import annotations
 import array
 import json
 import math
-import struct
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -29,32 +28,29 @@ from pathlib import Path
 from typing import cast
 
 import bpy
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Matrix, Vector
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from _blender_glb_helpers import (  # noqa: E402
+    BLENDER_TO_GLTF,
+    GLTF_TO_BLENDER,
+    gltf_node_local_matrix,
+    max_matrix_diff,
+    parse_glb_chunks,
+    resolve_gltf_child_object,
+    strip_blender_dup_suffix,
+    verify_extras_idproperty,
+    verify_material_pbr_wiring,
+    verify_scene_and_asset_extras,
+    verify_uvs,
+)
 
 ORIGIN_OFFSET_TOL = 1e-4
 MATRIX_WORLD_TOL = 1e-4
 PAIRWISE_SOCKET_TOL = 1e-6
-
-GLTF_TO_BLENDER = Matrix(
-    (
-        (1.0, 0.0, 0.0, 0.0),
-        (0.0, 0.0, -1.0, 0.0),
-        (0.0, 1.0, 0.0, 0.0),
-        (0.0, 0.0, 0.0, 1.0),
-    )
-)
-BLENDER_TO_GLTF = GLTF_TO_BLENDER.inverted()
-
-REQUIRED_NODE_EXTRA_KEYS = (
-    "schemaVersion",
-    "coordSystem",
-    "templateId",
-    "itemId",
-    "slotId",
-    "slotPath",
-    "occupied",
-    "sourceRenderer",
-)
 
 BOILERPLATE_EXACT_NAMES = frozenset(
     {
@@ -65,13 +61,6 @@ BOILERPLATE_EXACT_NAMES = frozenset(
         "root_anim",
     }
 )
-
-
-def strip_blender_dup_suffix(name: str) -> str:
-    parts = name.rsplit(".", 1)
-    if len(parts) == 2 and len(parts[1]) == 3 and parts[1].isdigit():
-        return parts[0]
-    return name
 
 
 def is_boilerplate_wrapper_name(name: str) -> bool:
@@ -85,29 +74,6 @@ def is_boilerplate_wrapper_name(name: str) -> bool:
         or lower.endswith("_model(clone)")
         or lower in BOILERPLATE_EXACT_NAMES
     )
-
-
-def parse_glb_chunks(glb_path: Path) -> tuple[dict[str, object], bytes]:
-    raw = glb_path.read_bytes()
-    if len(raw) < 20 or raw[:4] != b"glTF":
-        raise AssertionError(f"Not a valid GLB file: {glb_path}")
-    _, version, total_len = struct.unpack_from("<4sII", raw, 0)
-    if version != 2 or total_len != len(raw):
-        raise AssertionError(f"Unexpected GLB header version={version}, len={total_len} vs {len(raw)}")
-    jlen, jtype = struct.unpack_from("<I4s", raw, 12)
-    if jtype != b"JSON":
-        raise AssertionError(f"First GLB chunk is {jtype!r}, expected b'JSON'")
-    gltf = json.loads(raw[20 : 20 + jlen].decode("utf-8"))
-    if not isinstance(gltf, dict):
-        raise AssertionError("GLB JSON root must be an object")
-
-    bin_chunk = b""
-    bin_header_off = 20 + jlen
-    if bin_header_off + 8 <= len(raw):
-        blen, btype = struct.unpack_from("<I4s", raw, bin_header_off)
-        if btype == b"BIN\x00":
-            bin_chunk = raw[bin_header_off + 8 : bin_header_off + 8 + blen]
-    return cast(dict[str, object], gltf), bin_chunk
 
 
 def analyze_png_payload(gltf: Mapping[str, object], bin_chunk: bytes, glb_bytes: int) -> dict[str, object]:
@@ -149,78 +115,6 @@ def analyze_png_payload(gltf: Mapping[str, object], bin_chunk: bytes, glb_bytes:
         "rgba8_count": rgba8_count,
         "other_image_count": other_count,
     }
-
-
-def compose_trs_column_matrix(
-    t: tuple[float, float, float],
-    q_xyzw: tuple[float, float, float, float],
-    s: tuple[float, float, float],
-) -> Matrix:
-    qx, qy, qz, qw = q_xyzw
-    rot = Quaternion((qw, qx, qy, qz)).normalized().to_matrix().to_4x4()
-    trans = Matrix.Translation(Vector(t))
-    scale = Matrix.Diagonal((s[0], s[1], s[2], 1.0))
-    return trans @ rot @ scale
-
-
-def gltf_node_local_matrix(node_def: Mapping[str, object]) -> Matrix:
-    if "matrix" in node_def:
-        vals = [float(v) for v in cast(Sequence[float], node_def["matrix"])]
-        return Matrix(
-            (
-                (vals[0], vals[4], vals[8], vals[12]),
-                (vals[1], vals[5], vals[9], vals[13]),
-                (vals[2], vals[6], vals[10], vals[14]),
-                (vals[3], vals[7], vals[11], vals[15]),
-            )
-        )
-    raw_t = cast(Sequence[float], node_def.get("translation", (0.0, 0.0, 0.0)))
-    raw_q = cast(Sequence[float], node_def.get("rotation", (0.0, 0.0, 0.0, 1.0)))
-    raw_s = cast(Sequence[float], node_def.get("scale", (1.0, 1.0, 1.0)))
-    return compose_trs_column_matrix(
-        (float(raw_t[0]), float(raw_t[1]), float(raw_t[2])),
-        (float(raw_q[0]), float(raw_q[1]), float(raw_q[2]), float(raw_q[3])),
-        (float(raw_s[0]), float(raw_s[1]), float(raw_s[2])),
-    )
-
-
-def max_matrix_diff(a: Matrix, b: Matrix) -> float:
-    return max(abs(a[r][c] - b[r][c]) for r in range(4) for c in range(4))
-
-
-def walk_upstream_image_nodes(socket: bpy.types.NodeSocket) -> list[bpy.types.ShaderNodeTexImage]:
-    found: list[bpy.types.ShaderNodeTexImage] = []
-    visited: set[bpy.types.Node] = set()
-    stack = [link.from_node for link in socket.links]
-    while stack:
-        node = stack.pop()
-        if node in visited:
-            continue
-        visited.add(node)
-        if node.type == "TEX_IMAGE":
-            found.append(node)
-            continue
-        for inp in node.inputs:
-            for link in inp.links:
-                stack.append(link.from_node)
-    return found
-
-
-def verify_extras_idproperty(label: str, container: bpy.types.ID, require_node_fields: bool = True) -> Mapping[str, object]:
-    if "inspectExport" not in container:
-        raise AssertionError(f"{label} is missing 'inspectExport' custom property")
-    prop = container["inspectExport"]
-    prop_type = type(prop).__name__
-    if prop_type != "IDPropertyGroup":
-        raise AssertionError(f"{label}['inspectExport'] must be IDPropertyGroup, got {prop_type}")
-    prop_map = cast(Mapping[str, object], prop)
-    if prop_map.get("schemaVersion") != 1:
-        raise AssertionError(f"{label}: expected schemaVersion == 1, got {prop_map.get('schemaVersion')!r}")
-    if require_node_fields:
-        for key in REQUIRED_NODE_EXTRA_KEYS:
-            if key not in prop_map:
-                raise AssertionError(f"{label}: missing required inspectExport key '{key}'")
-    return prop_map
 
 
 def compute_exact_mesh_aabb() -> tuple[Vector, Vector, int]:
@@ -287,16 +181,9 @@ def verify_and_measure_materials(gltf: Mapping[str, object]) -> dict[str, object
     roughness_means: list[float] = []
 
     for mat_def in materials_list:
-        name = str(mat_def["name"])
-        if name not in mats_by_name:
-            raise AssertionError(f"Material '{name}' missing in Blender")
-        mat = mats_by_name[name]
-        if mat.node_tree is None:
-            raise AssertionError(f"Material '{name}' has no node tree")
-
-        principled = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-        if principled is None:
-            raise AssertionError(f"Material '{name}' has no Principled BSDF node")
+        info = verify_material_pbr_wiring(mat_def, mats_by_name)
+        name = info.name
+        principled = info.principled
 
         exts = cast(Mapping[str, object], mat_def.get("extensions", {}))
         if "KHR_materials_specular" in exts:
@@ -310,39 +197,11 @@ def verify_and_measure_materials(gltf: Mapping[str, object]) -> dict[str, object
         if "KHR_materials_ior" in exts:
             khr_ior_count += 1
 
-        mat_extras = mat_def.get("extras")
-        shader_name = ""
-        if isinstance(mat_extras, Mapping) and "inspectExport" in mat_extras:
-            mat_prop = verify_extras_idproperty(f"material '{name}'", mat, require_node_fields=False)
-            shader_name = str(mat_prop.get("shaderName", ""))
-
-        pbr = cast(Mapping[str, object], mat_def.get("pbrMetallicRoughness", {}))
-        if "baseColorTexture" in pbr:
-            bc_images = walk_upstream_image_nodes(principled.inputs["Base Color"])
-            if not bc_images:
-                raise AssertionError(f"Material '{name}' baseColorTexture not wired to Base Color")
-            for tex_node in bc_images:
-                if tex_node.image is None or tex_node.image.size[0] <= 0:
-                    raise AssertionError(f"Material '{name}' Base Color image failed to load")
-                if tex_node.image.colorspace_settings.name != "sRGB":
-                    raise AssertionError(
-                        f"Material '{name}' Base Color colorspace expected sRGB, got {tex_node.image.colorspace_settings.name}"
-                    )
-
+        shader_name = str(info.extras.get("shaderName", "")) if info.extras is not None else ""
         is_eft_specular = "bumped specular" in shader_name.lower()
-        if "metallicRoughnessTexture" in pbr:
-            rough_images = walk_upstream_image_nodes(principled.inputs["Roughness"])
-            metal_images = walk_upstream_image_nodes(principled.inputs["Metallic"])
-            if not rough_images or not metal_images:
-                raise AssertionError(f"Material '{name}' metallicRoughnessTexture not wired to Roughness/Metallic")
-            for tex_node in rough_images + metal_images:
-                if tex_node.image is None or tex_node.image.size[0] <= 0:
-                    raise AssertionError(f"Material '{name}' MetallicRoughness image failed to load")
-                if tex_node.image.colorspace_settings.name != "Non-Color":
-                    raise AssertionError(
-                        f"Material '{name}' MetallicRoughness colorspace expected Non-Color, got {tex_node.image.colorspace_settings.name}"
-                    )
-            _, mean_g, mean_b, _ = sample_image_channel_means(rough_images[0].image)
+
+        if info.roughness_images:
+            _, mean_g, mean_b, _ = sample_image_channel_means(info.roughness_images[0].image)
             roughness_means.append(mean_g)
             if is_eft_specular and mean_b > 0.05:
                 metallic_eft_specular_violations.append(f"{name}(mean_metallic={mean_b:.3f})")
@@ -353,30 +212,13 @@ def verify_and_measure_materials(gltf: Mapping[str, object]) -> dict[str, object
             if is_eft_specular and m_val > 0.05:
                 metallic_eft_specular_violations.append(f"{name}(metallic={m_val:.3f})")
 
-        if "normalTexture" in mat_def:
-            normal_input = principled.inputs["Normal"]
-            if not normal_input.links or normal_input.links[0].from_node.type != "NORMAL_MAP":
-                raise AssertionError(f"Material '{name}' Normal input must be driven by NORMAL_MAP")
-            norm_images = walk_upstream_image_nodes(normal_input)
-            if not norm_images:
-                raise AssertionError(f"Material '{name}' Normal Map has no upstream image")
-            for tex_node in norm_images:
-                if tex_node.image is None or tex_node.image.size[0] <= 0:
-                    raise AssertionError(f"Material '{name}' Normal image failed to load")
-                if tex_node.image.colorspace_settings.name != "Non-Color":
-                    raise AssertionError(
-                        f"Material '{name}' Normal colorspace expected Non-Color, got {tex_node.image.colorspace_settings.name}"
-                    )
-            mean_r, mean_g, mean_b, _ = sample_image_channel_means(norm_images[0].image)
+        if info.normal_images:
+            mean_r, mean_g, mean_b, _ = sample_image_channel_means(info.normal_images[0].image)
             normal_maps_checked += 1
             # Tangent-space unpacked normals have Z (B channel) predominantly near +1.0 (> 0.70);
             # un-unpacked DXT5nm/BC7 normals have R ~= 0.99 and B ~= G ~= 0.50.
             if mean_b < 0.70 or (mean_r > 0.95 and abs(mean_g - mean_b) < 0.05):
                 corrupted_normal_maps.append(f"{name}(rgb={mean_r:.2f},{mean_g:.2f},{mean_b:.2f})")
-
-        alpha_mode = str(mat_def.get("alphaMode", "OPAQUE"))
-        if alpha_mode == "OPAQUE" and principled.inputs["Alpha"].is_linked:
-            raise AssertionError(f"Opaque material '{name}' must not link Principled BSDF Alpha")
 
         # Glass / optic / DepthZwrite translucency & low roughness check
         shader_low = shader_name.lower()
@@ -408,29 +250,9 @@ def verify_and_measure_materials(gltf: Mapping[str, object]) -> dict[str, object
 
 
 def collect_hierarchy_and_sockets(gltf: Mapping[str, object]) -> tuple[dict[str, object], dict[str, Matrix]]:
-    asset_def = cast(Mapping[str, object], gltf.get("asset", {}))
-    if asset_def.get("extras") is not None:
-        raise AssertionError("asset.extras must not be set (Blender drops it)")
-    verify_extras_idproperty("scene", bpy.context.scene, require_node_fields=True)
-
-    nodes = cast(Sequence[Mapping[str, object]], gltf.get("nodes", ()))
-    scenes = cast(Sequence[Mapping[str, object]], gltf.get("scenes", ()))
-    if not scenes or not scenes[0].get("nodes"):
-        raise AssertionError("GLB scene has no root nodes")
-
+    nodes, root_indices = verify_scene_and_asset_extras(gltf)
     objs_by_name = {obj.name: obj for obj in bpy.data.objects}
     claimed: set[bpy.types.Object] = set()
-
-    def resolve_child_object(name: str, parent_obj: bpy.types.Object | None) -> bpy.types.Object:
-        candidates = parent_obj.children if parent_obj is not None else [o for o in bpy.data.objects if o.parent is None]
-        for candidate in candidates:
-            if candidate not in claimed and (candidate.name == name or candidate.name.startswith(f"{name}.")):
-                claimed.add(candidate)
-                return candidate
-        if name in objs_by_name and objs_by_name[name] not in claimed:
-            claimed.add(objs_by_name[name])
-            return objs_by_name[name]
-        raise AssertionError(f"GLB node '{name}' missing from Blender scene")
 
     analytical_mod_sockets: dict[str, Matrix] = {}
     blender_mod_sockets: dict[str, Matrix] = {}
@@ -444,7 +266,7 @@ def collect_hierarchy_and_sockets(gltf: Mapping[str, object]) -> tuple[dict[str,
         nonlocal occupied_sockets, empty_sockets, skinned_sources, mesh_sources, max_node_world_err
         node_def = nodes[node_idx]
         name = str(node_def["name"])
-        obj = resolve_child_object(name, parent_obj)
+        obj = resolve_gltf_child_object(name, parent_obj, objs_by_name, claimed)
 
         local_gltf = gltf_node_local_matrix(node_def)
         world_gltf = parent_gltf_world @ local_gltf
@@ -483,7 +305,7 @@ def collect_hierarchy_and_sockets(gltf: Mapping[str, object]) -> tuple[dict[str,
         for child_idx in cast(Sequence[int], node_def.get("children", ())):
             walk(child_idx, world_gltf, obj, slot_key)
 
-    for r_idx in cast(Sequence[int], scenes[0]["nodes"]):
+    for r_idx in root_indices:
         walk(r_idx, Matrix.Identity(4), None, "")
 
     # Self-consistency check on pairwise mod_* relative transforms (glTF analytical vs Blender imported)
@@ -532,28 +354,6 @@ def collect_hierarchy_and_sockets(gltf: Mapping[str, object]) -> tuple[dict[str,
     return metrics, blender_mod_sockets
 
 
-def verify_uvs(allow_tiled_uvs: bool) -> int:
-    mesh_objects = [obj for obj in bpy.data.objects if obj.type == "MESH"]
-    if not mesh_objects:
-        raise AssertionError("No MESH objects imported")
-    checked = 0
-    for obj in mesh_objects:
-        mesh = obj.data
-        if len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
-            raise AssertionError(f"Mesh '{obj.name}' has empty geometry")
-        if not mesh.uv_layers:
-            raise AssertionError(f"Mesh '{obj.name}' has no UV layers")
-        for uv_layer in mesh.uv_layers:
-            for loop_uv in uv_layer.data:
-                u, v = loop_uv.uv.x, loop_uv.uv.y
-                if not (math.isfinite(u) and math.isfinite(v)):
-                    raise AssertionError(f"Mesh '{obj.name}' has non-finite UV ({u}, {v})")
-                if not allow_tiled_uvs and not (-1e-4 <= u <= 1.0 + 1e-4 and -1e-4 <= v <= 1.0 + 1e-4):
-                    raise AssertionError(f"Mesh '{obj.name}' UV out of [0,1]: ({u:.4f}, {v:.4f})")
-                checked += 1
-    return checked
-
-
 def render_neutral_studio_side_view(min_v: Vector, max_v: Vector, render_out: Path | None) -> dict[str, object]:
     scene = bpy.context.scene
     # Use Cycles CPU for deterministic headless rendering without GPU/OpenGL context issues
@@ -577,11 +377,14 @@ def render_neutral_studio_side_view(min_v: Vector, max_v: Vector, render_out: Pa
 
     # Neutral mid-gray studio world
     world = bpy.data.worlds.new("NeutralStudioWorld")
+    if world.node_tree is None and hasattr(world, "use_nodes"):
+        world.use_nodes = True
     scene.world = world
-    bg = world.node_tree.nodes.get("Background")
-    if bg is not None:
-        bg.inputs["Color"].default_value = (0.22, 0.22, 0.22, 1.0)
-        bg.inputs["Strength"].default_value = 0.8
+    if world.node_tree is not None:
+        bg = world.node_tree.nodes.get("Background")
+        if bg is not None:
+            bg.inputs["Color"].default_value = (0.22, 0.22, 0.22, 1.0)
+            bg.inputs["Strength"].default_value = 0.8
 
     center = (min_v + max_v) * 0.5
     size = max_v - min_v

@@ -13,6 +13,10 @@ license = [
   "SPDX:GPL-3.0-or-later",
 ]
 
+copyright = [
+  "2026 TerribleTurtle",
+]
+
 tags = [
   "Import-Export",
   "3D View",
@@ -25,5 +29,6 @@ files = "Scan and import local GLB exports from your export folder"
 paths_exclude_pattern = [
   "__pycache__/",
   "*.pyc",
+  "*.pyo",
   ".DS_Store",
 ]

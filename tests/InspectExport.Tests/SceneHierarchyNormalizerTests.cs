@@ -92,13 +92,13 @@ public sealed class SceneHierarchyNormalizerTests
         {
             Matrix4x4 rawWorld = rawModel.LogicalNodes.Single(n => n.Name == name).WorldMatrix;
             Matrix4x4 grpWorld = grpModel.LogicalNodes.Single(n => n.Name == name).WorldMatrix;
-            float diff = MaxMatrixElementDiff(rawWorld, grpWorld);
+            float diff = TestHelpers.MaxMatrixElementDiff(rawWorld, grpWorld);
             Assert.True(diff <= TransformTolerance, $"World matrix drift on '{name}' = {diff:E3} > {TransformTolerance:E1}");
         }
 
         // Pairwise mod_* socket relative transforms remain invariant <= 1e-6
         string[] sockets = ["mod_scope", "mod_aim_camera", "mod_muzzle"];
-        AssertPairwiseSocketInvariance(rawModel, grpModel, sockets);
+        TestHelpers.AssertPairwiseSocketInvariance(rawModel, grpModel, sockets, TransformTolerance);
     }
 
     [Fact]
@@ -162,7 +162,7 @@ public sealed class SceneHierarchyNormalizerTests
         {
             Matrix4x4 relRaw = rawModel.LogicalNodes.Single(n => n.Name == partName).WorldMatrix * rawInvSocket;
             Matrix4x4 relReady = readyModel.LogicalNodes.Single(n => n.Name == partName).WorldMatrix * readyInvSocket;
-            float diff = MaxMatrixElementDiff(relRaw, relReady);
+            float diff = TestHelpers.MaxMatrixElementDiff(relRaw, relReady);
             Assert.True(diff <= TransformTolerance, $"Relative pose drift for '{partName}' = {diff:E3} > {TransformTolerance:E1}");
         }
     }
@@ -314,6 +314,135 @@ public sealed class SceneHierarchyNormalizerTests
         Assert.False(mixed);
     }
 
+    [Fact]
+    public void CenterAtOrigin_ShiftsBothRootMeshAndChildrenToCenterCombinedAabb()
+    {
+        var rootExtras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "MeshRenderer");
+        // Root mesh spans X in [2, 4], Y in [0, 2], Z in [0, 0]
+        var rootMesh = new DecodedMeshData(
+            Positions: [new(2f, 0f, 0f), new(4f, 0f, 0f), new(2f, 2f, 0f)],
+            Normals: [Vector3.UnitZ, Vector3.UnitZ, Vector3.UnitZ],
+            Uv0: [Vector2.Zero, Vector2.UnitX, Vector2.UnitY],
+            Uv1: null,
+            Colors: null,
+            SubMeshes: [new(0, [0, 1, 2])]);
+
+        // Child mesh at translation (6, 4, 2) with local box [0, 2] x [0, 2] x [0, 0] -> world [6..8, 4..6, 2]
+        // Combined AABB: min=(2, 0, 0), max=(8, 6, 2) -> center=(5, 3, 1)
+        var childNode = MakeMeshNode(
+            "child_part",
+            new LocalTransform(new Vector3(6f, 4f, 2f), Quaternion.Identity, Vector3.One),
+            size: 2f,
+            gridSubdiv: 1);
+
+        var scene = new ExportSceneDescriptor(
+            "root_mesh_center_test",
+            new ExportNodeDescriptor(
+                "item_root",
+                LocalTransform.Identity,
+                Mesh: new ExportMeshDescriptor("root_mesh", rootMesh),
+                Extras: rootExtras,
+                Children: [childNode]),
+            [new ExportMaterialDescriptor("mat")],
+            rootExtras);
+
+        ExportSceneDescriptor centered = SceneHierarchyNormalizer.CenterAtOrigin(scene);
+
+        Assert.NotNull(centered.RootNode.Mesh);
+        Assert.Equal(new Vector3(-3f, -3f, -1f), centered.RootNode.Mesh.Geometry.Positions[0]);
+        Assert.Equal(new Vector3(-1f, -3f, -1f), centered.RootNode.Mesh.Geometry.Positions[1]);
+
+        ExportNodeDescriptor shiftedChild = Assert.Single(centered.RootNode.Children!);
+        Assert.Equal(new Vector3(1f, 1f, 1f), shiftedChild.UnityLocalTransform.Translation);
+
+        // Verify centered GLB AABB is at (0, 0, 0)
+        byte[] glb = GltfExportBuilder.BuildGlb(centered);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+        var minV = new Vector3(float.PositiveInfinity);
+        var maxV = new Vector3(float.NegativeInfinity);
+        foreach (Node node in model.LogicalNodes)
+        {
+            if (node.Mesh is null) continue;
+            foreach (MeshPrimitive prim in node.Mesh.Primitives)
+            {
+                foreach (Vector3 pos in prim.GetVertexAccessor("POSITION").AsVector3Array())
+                {
+                    Vector3 w = Vector3.Transform(pos, node.WorldMatrix);
+                    minV = Vector3.Min(minV, w);
+                    maxV = Vector3.Max(maxV, w);
+                }
+            }
+        }
+        Assert.True(((minV + maxV) * 0.5f).Length() <= 1e-5f);
+    }
+
+    [Fact]
+    public void FlattenWrappers_PreservesMeshWrappersAndSlottedWrappersAndEmptyWrappers()
+    {
+        var rootExtras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "None");
+
+        // 1) Boilerplate name WITH a Mesh must NOT be collapsed
+        var meshWrapper = new ExportNodeDescriptor(
+            "Weapon_root",
+            LocalTransform.Identity,
+            Mesh: new ExportMeshDescriptor("body_mesh", CreateGridMesh(0.1f, 1)),
+            Extras: null,
+            Children: [MakeMeshNode("child_of_mesh_wrapper", LocalTransform.Identity, 0.05f, 1)]);
+
+        // 2) Boilerplate name WITH a non-empty SlotId must NOT be collapsed
+        var slottedWrapper = new ExportNodeDescriptor(
+            "Item_root",
+            LocalTransform.Identity,
+            Mesh: null,
+            Extras: new InspectExportNodeExtras("tpl", "itm", "custom_slot", "root/custom_slot", true, "None"),
+            Children: [MakeMeshNode("child_of_slotted_wrapper", LocalTransform.Identity, 0.05f, 1)]);
+
+        // 3) Empty boilerplate node with no children must NOT be collapsed
+        var emptyWrapper = new ExportNodeDescriptor(
+            "weapon",
+            LocalTransform.Identity,
+            Mesh: null,
+            Extras: null,
+            Children: null);
+
+        // 4) Valid boilerplate wrapper IS collapsed and its transform composes onto child
+        var promotedChild = MakeMeshNode(
+            "promoted_leaf",
+            new LocalTransform(new Vector3(0.1f, 0f, 0f), Quaternion.Identity, Vector3.One),
+            0.05f,
+            1);
+        var validWrapper = new ExportNodeDescriptor(
+            "Weapon_root_anim",
+            new LocalTransform(new Vector3(0f, 0.25f, 0f), Quaternion.Identity, Vector3.One),
+            Mesh: null,
+            Extras: null,
+            Children: [promotedChild]);
+
+        var scene = new ExportSceneDescriptor(
+            "flatten_edges",
+            new ExportNodeDescriptor(
+                "item_test_container",
+                LocalTransform.Identity,
+                null,
+                rootExtras,
+                [meshWrapper, slottedWrapper, emptyWrapper, validWrapper]),
+            [],
+            rootExtras);
+
+        ExportSceneDescriptor flattened = SceneHierarchyNormalizer.FlattenWrappers(scene);
+        Assert.Equal("item_test", flattened.RootNode.Name);
+        Assert.NotNull(flattened.RootNode.Children);
+
+        Assert.Contains(flattened.RootNode.Children, c => c.Name == "Weapon_root");
+        Assert.Contains(flattened.RootNode.Children, c => c.Name == "Item_root");
+        Assert.Contains(flattened.RootNode.Children, c => c.Name == "weapon");
+        Assert.DoesNotContain(flattened.RootNode.Children, c => c.Name == "Weapon_root_anim");
+
+        ExportNodeDescriptor promoted = Assert.Single(flattened.RootNode.Children, c => c.Name == "promoted_leaf");
+        Assert.Equal(new Vector3(0.1f, 0.25f, 0f), promoted.UnityLocalTransform.Translation);
+    }
+
     private static ExportNodeDescriptor MakeMeshNode(string name, LocalTransform transform, float size, int gridSubdiv)
         => new(
             Name: name,
@@ -366,38 +495,5 @@ public sealed class SceneHierarchyNormalizerTests
             Uv1: null,
             Colors: null,
             SubMeshes: [new SubMeshIndices(0, [.. indices])]);
-    }
-
-    private static void AssertPairwiseSocketInvariance(ModelRoot rawModel, ModelRoot readyModel, string[] sockets)
-    {
-        Dictionary<string, Matrix4x4> rawWorld = sockets.ToDictionary(s => s, s => rawModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
-        Dictionary<string, Matrix4x4> readyWorld = sockets.ToDictionary(s => s, s => readyModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
-
-        foreach (string a in sockets)
-        {
-            Assert.True(Matrix4x4.Invert(rawWorld[a], out Matrix4x4 rawInvA));
-            Assert.True(Matrix4x4.Invert(readyWorld[a], out Matrix4x4 readyInvA));
-            foreach (string b in sockets)
-            {
-                Matrix4x4 relRaw = rawWorld[b] * rawInvA;
-                Matrix4x4 relReady = readyWorld[b] * readyInvA;
-                float diff = MaxMatrixElementDiff(relRaw, relReady);
-                Assert.True(diff <= TransformTolerance, $"Socket pairwise drift ({a} -> {b}) = {diff:E3} > {TransformTolerance:E1}");
-            }
-        }
-    }
-
-    private static float MaxMatrixElementDiff(Matrix4x4 a, Matrix4x4 b)
-    {
-        float max = 0f;
-        for (int r = 0; r < 4; r++)
-        {
-            for (int c = 0; c < 4; c++)
-            {
-                float d = MathF.Abs(a[r, c] - b[r, c]);
-                if (d > max) max = d;
-            }
-        }
-        return max;
     }
 }

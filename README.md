@@ -4,7 +4,7 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 
 ## Features (Phase 1 — SPT 5.0 `.glb` Exporter)
 
-- **Target environment:** SPT 5.0 (`net10.0`, `BepInEx.Unity.IL2CPP`, EFT `1.3.5.1`, Unity `6000.5.7f1`) and Blender `5.3+`.
+- **Target environment:** SPT 5.0 (`net10.0`, `BepInEx.Unity.IL2CPP`, EFT `1.3.5.1`, Unity `6000.5.7f1`) and Blender `4.2+` / `5.3+`.
 - **In-game export triggers:**
   - **Inspect window:** `EXPORT` button in the caption bar (positioned dynamically to the left of sibling buttons, including `UIFixes` resize/snap buttons, with zero overlap).
   - **Edit Preset & Weapon Modding screens:** `EXPORT GLB` button beside `BACK`.
@@ -47,10 +47,10 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 - Local SPT assembly paths are resolved via the `SPT_PATH` environment variable or an untracked `src/InspectExport.Plugin/InspectExport.Plugin.csproj.user` file defining `<SPTPath>`. Game DLLs and hardcoded local paths are never committed.
 
 ```powershell
-# Run core unit tests
-dotnet test InspectExport.sln
+# Run core unit tests (no local SPT install required)
+dotnet test tests/InspectExport.Tests/InspectExport.Tests.csproj
 
-# Build Release plugin
+# Build Release plugin (or run `dotnet test InspectExport.sln` once SPT_PATH is configured)
 $env:SPT_PATH = "<path-to-spt-5.0-root>"
 dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release --no-incremental
 

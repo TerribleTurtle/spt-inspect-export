@@ -121,22 +121,13 @@ internal static class ModdingScreenButtonPatches
             exportButton = CreateScreenExportButton(backButton, parent);
         }
 
-        if (exportButton.OnClick == null || exportButton.OnClick.GetPersistentEventCount() > 0)
-        {
-            exportButton.OnClick = new UnityEvent();
-        }
-        else
-        {
-            exportButton.OnClick.RemoveAllListeners();
-        }
+        exportButton.OnClick = ExportButtonHelper.ResetAndBindClick(
+            exportButton.OnClick,
+            static () => new UnityEvent(),
+            previewResolver,
+            screenName);
 
-        exportButton.OnClick.AddListener((UnityAction)(() => HandleExportClick(previewResolver, screenName)));
-        exportButton.gameObject.SetActive(true);
-
-        CaptionButtonRepositioner repositioner =
-            exportButton.gameObject.GetComponent<CaptionButtonRepositioner>()
-            ?? exportButton.gameObject.AddComponent<CaptionButtonRepositioner>();
-        repositioner.Configure(parent, backRect, ButtonGap);
+        ExportButtonHelper.ActivateAndTrackPosition(exportButton.gameObject, parent, backRect, ButtonGap);
     }
 
     private static DefaultUIButton CreateScreenExportButton(DefaultUIButton backButton, Transform parent)
@@ -154,18 +145,5 @@ internal static class ModdingScreenButtonPatches
         exportButton.SetIcon(null, null);
 
         return exportButton;
-    }
-
-    private static void HandleExportClick(Func<WeaponPreview?> previewResolver, string screenName)
-    {
-        try
-        {
-            WeaponPreview? preview = previewResolver();
-            Plugin.Coordinator.TryExportPreview(preview);
-        }
-        catch (Exception ex)
-        {
-            Plugin.Logger.LogError($"[InspectExport] {screenName} export button click failed: {ex}");
-        }
     }
 }

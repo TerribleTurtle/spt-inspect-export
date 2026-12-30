@@ -464,38 +464,110 @@ public sealed class GltfExportBuilderTests
         Assert.True(aabbCenter.Length() <= 1e-5f, $"Expected centered AABB within 1e-5, got {aabbCenter} (len={aabbCenter.Length()})");
 
         // Pairwise mod_* relative transform invariance <= 1e-6 across EVERY pair (A, B)
-        Dictionary<string, Matrix4x4> rawWorld = expectedSockets.ToDictionary(s => s, s => rawModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
-        Dictionary<string, Matrix4x4> readyWorld = expectedSockets.ToDictionary(s => s, s => readyModel.LogicalNodes.Single(n => n.Name == s).WorldMatrix);
-
-        foreach (string a in expectedSockets)
-        {
-            Assert.True(Matrix4x4.Invert(rawWorld[a], out Matrix4x4 rawInvA));
-            Assert.True(Matrix4x4.Invert(readyWorld[a], out Matrix4x4 readyInvA));
-            foreach (string b in expectedSockets)
-            {
-                // Row-vector relative transform from A to B: M_B * inv(M_A)
-                Matrix4x4 relRaw = rawWorld[b] * rawInvA;
-                Matrix4x4 relReady = readyWorld[b] * readyInvA;
-                float maxDiff = MaxMatrixElementDiff(relRaw, relReady);
-                Assert.True(
-                    maxDiff <= 1e-6f,
-                    $"Pairwise mod_* relative transform drift ({a} -> {b}) = {maxDiff:E3} > 1e-6");
-            }
-        }
+        TestHelpers.AssertPairwiseSocketInvariance(rawModel, readyModel, expectedSockets);
     }
 
-    private static float MaxMatrixElementDiff(Matrix4x4 a, Matrix4x4 b)
+    [Fact]
+    public void BuildGlb_RespectsEmissiveFactorSuppressionAndNullDefault()
     {
-        float max = 0f;
-        for (int r = 0; r < 4; r++)
+        var geo = CreateUnitQuadMesh(materialIndex: 0, size: 0.1f);
+        var geo2 = CreateUnitQuadMesh(materialIndex: 1, size: 0.1f);
+        var extras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "MeshRenderer");
+
+        byte[] emissivePng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            [255, 64, 32, 255],
+            width: 1,
+            height: 1);
+
+        var suppressedMat = new ExportMaterialDescriptor(
+            Name: "emissive_suppressed_mat",
+            EmissivePng: emissivePng,
+            EmissiveFactor: Vector3.Zero);
+
+        var defaultOneMat = new ExportMaterialDescriptor(
+            Name: "emissive_default_one_mat",
+            EmissivePng: emissivePng,
+            EmissiveFactor: null);
+
+        var child = new ExportNodeDescriptor(
+            "child_emissive",
+            LocalTransform.Identity,
+            new ExportMeshDescriptor("mesh2", geo2),
+            extras);
+
+        var scene = new ExportSceneDescriptor(
+            "emissive_contract_test",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("mesh1", geo), extras, [child]),
+            [suppressedMat, defaultOneMat],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        Material matSuppressed = Assert.Single(model.LogicalMaterials, m => m.Name == "emissive_suppressed_mat");
+        MaterialChannel? suppressedCh = matSuppressed.FindChannel("Emissive");
+        Assert.Null(suppressedCh?.Texture);
+        if (suppressedCh is MaterialChannel sc)
         {
-            for (int c = 0; c < 4; c++)
-            {
-                float d = MathF.Abs(a[r, c] - b[r, c]);
-                if (d > max) max = d;
-            }
+            Assert.Equal(Vector3.Zero, new Vector3(sc.Color.X, sc.Color.Y, sc.Color.Z));
         }
-        return max;
+
+        Material matDefaultOne = Assert.Single(model.LogicalMaterials, m => m.Name == "emissive_default_one_mat");
+        MaterialChannel? defaultCh = matDefaultOne.FindChannel("Emissive");
+        Assert.NotNull(defaultCh);
+        Assert.NotNull(defaultCh.Value.Texture);
+        AssertVectorsClose(Vector3.One, new Vector3(defaultCh.Value.Color.X, defaultCh.Value.Color.Y, defaultCh.Value.Color.Z), Tolerance);
+    }
+
+    [Fact]
+    public void BuildGlb_WiresAlphaMaskCutoffDoubleSidedAndOutOfRangeMaterialFallback()
+    {
+        var maskedGeo = CreateUnitQuadMesh(materialIndex: 0, size: 0.1f);
+        var fallbackGeo = new DecodedMeshData(
+            Positions: maskedGeo.Positions,
+            Normals: maskedGeo.Normals,
+            Uv0: maskedGeo.Uv0,
+            Uv1: null,
+            Colors: null,
+            SubMeshes:
+            [
+                new SubMeshIndices(-1, [0, 1, 2]),
+                new SubMeshIndices(99, [0, 2, 3]),
+            ]);
+
+        var extras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "MeshRenderer");
+        var maskedMat = new ExportMaterialDescriptor(
+            Name: "foliage_mask_mat",
+            AlphaMode: MaterialAlphaMode.Mask,
+            AlphaCutoff: 0.35f,
+            DoubleSided: true);
+
+        var child = new ExportNodeDescriptor(
+            "fallback_part",
+            LocalTransform.Identity,
+            new ExportMeshDescriptor("fallback_mesh", fallbackGeo),
+            extras);
+
+        var scene = new ExportSceneDescriptor(
+            "mask_and_fallback_test",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("masked_mesh", maskedGeo), extras, [child]),
+            [maskedMat],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        Material mat = Assert.Single(model.LogicalMaterials, m => m.Name == "foliage_mask_mat");
+        Assert.Equal(AlphaMode.MASK, mat.Alpha);
+        Assert.InRange(MathF.Abs(mat.AlphaCutoff - 0.35f), 0f, Tolerance);
+        Assert.True(mat.DoubleSided);
+
+        Material fallback = Assert.Single(model.LogicalMaterials, m => m.Name == "inspect_export_default");
+        Node fallbackNode = Assert.Single(model.LogicalNodes, n => n.Name == "fallback_part");
+        Assert.NotNull(fallbackNode.Mesh);
+        Assert.All(fallbackNode.Mesh.Primitives, p => Assert.Equal(fallback, p.Material));
     }
 
     private static readonly LocalTransform SyntheticScopeUnityTransform = new(
@@ -513,7 +585,7 @@ public sealed class GltfExportBuilderTests
         Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.0f, 0.0f, 0.45f)),
         new Vector3(1.1f, 0.9f, 1.0f));
 
-    public static ExportSceneDescriptor CreateSyntheticWeaponScene()
+    private static ExportSceneDescriptor CreateSyntheticWeaponScene()
     {
         // 4x4 synthetic EFT textures (Unity bottom-up)
         var albedoRaw = new byte[4 * 4 * 4];
@@ -527,7 +599,7 @@ public sealed class GltfExportBuilderTests
             albedoRaw[o + 2] = 78;
             albedoRaw[o + 3] = 180; // EFT gloss stored in _MainTex.a
 
-            // DXT5nm slightly tilted normal (A=160, G=128)
+            // DXT5nm slightly tilted normal (R=255, G=128, A=160)
             dxt5nmRaw[o + 0] = 255;
             dxt5nmRaw[o + 1] = 128;
             dxt5nmRaw[o + 2] = 0;
@@ -544,13 +616,12 @@ public sealed class GltfExportBuilderTests
         var normalImg = new RgbaImage(4, 4, dxt5nmRaw);
         var specImg = new RgbaImage(4, 4, specRaw);
 
-        byte[] baseColorPng = TextureChannelPacker.EncodePngRgba8(
-            TextureChannelPacker.StripAlphaToOpaque(albedoImg, flipVertical: true), 4, 4);
-        byte[] mrPng = TextureChannelPacker.EncodePngRgba8(
-            TextureChannelPacker.PackFromEftSpecular(
-                albedoImg, specImg, null, glossiness: 1f, specularIntensity: 1f, Vector3.One, flipVertical: true), 4, 4);
-        byte[] normalPng = TextureChannelPacker.EncodePngRgba8(
-            TextureChannelPacker.UnpackNormalMap(normalImg, NormalMapEncoding.Dxt5nm, flipVertical: true), 4, 4);
+        byte[] baseColorPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.FlipRowsVertical(albedoImg.Pixels, 4, 4), 4, 4);
+        byte[] mrPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.PackFromEftSMap(specImg, specularness: 1f, flipVertical: true), 4, 4);
+        byte[] normalPng = TextureChannelPacker.EncodePngRgb24FromRgba(
+            TextureChannelPacker.UnpackNormalMap(normalImg, NormalMapEncoding.UnityAgOrRg, flipVertical: true), 4, 4);
 
         var weaponMaterial = new ExportMaterialDescriptor(
             Name: "ak74n_receiver_mat",

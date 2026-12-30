@@ -7,7 +7,7 @@ import bpy
 from bpy.props import EnumProperty
 from mathutils import Vector
 
-from . import inspection, metadata
+from . import importer, inspection, metadata
 
 STUDIO_COLLECTION_NAME = "InspectExport_Studio"
 STUDIO_BACKDROP_MESH_NAME = "InspectExport_Backdrop_Mesh"
@@ -49,6 +49,19 @@ def _find_principled_bsdf(mat: bpy.types.Material) -> bpy.types.Node | None:
     return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
 
 
+def _find_normal_map_node(mat: bpy.types.Material) -> bpy.types.Node | None:
+    bsdf = _find_principled_bsdf(mat)
+    if bsdf is None or "Normal" not in bsdf.inputs:
+        return None
+    normal_input = bsdf.inputs["Normal"]
+    if not normal_input.is_linked or not normal_input.links:
+        return None
+    nm = normal_input.links[0].from_node
+    if nm.type == "NORMAL_MAP" and "Strength" in nm.inputs:
+        return nm
+    return None
+
+
 def _get_or_create_studio_collection(context: bpy.types.Context) -> bpy.types.Collection:
     col = bpy.data.collections.get(STUDIO_COLLECTION_NAME)
     if col is None:
@@ -63,14 +76,6 @@ def _find_studio_object(role: str) -> bpy.types.Object | None:
         if obj.get(PROP_STUDIO_ROLE) == role:
             return obj
     return None
-
-
-def _ensure_linked_only_to(obj: bpy.types.Object, col: bpy.types.Collection) -> None:
-    for existing in list(obj.users_collection):
-        if existing != col:
-            existing.objects.unlink(obj)
-    if obj.name not in col.objects:
-        col.objects.link(obj)
 
 
 def _upsert_area_light(
@@ -104,7 +109,7 @@ def _upsert_area_light(
     if direction.length > 1e-6:
         obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
-    _ensure_linked_only_to(obj, studio_col)
+    importer.move_objects_to_collection([obj], studio_col)
     return obj
 
 
@@ -191,7 +196,7 @@ def _upsert_backdrop(
     obj.rotation_euler = (0.0, 0.0, backdrop_yaw)
     obj.scale = Vector((scale, scale, scale))
     obj.hide_select = True
-    _ensure_linked_only_to(obj, studio_col)
+    importer.move_objects_to_collection([obj], studio_col)
     return obj
 
 
@@ -220,7 +225,7 @@ def _upsert_studio_camera(studio_col: bpy.types.Collection) -> bpy.types.Object:
 
     cam_data.lens = 50.0
     cam_data.sensor_width = 36.0
-    _ensure_linked_only_to(obj, studio_col)
+    importer.move_objects_to_collection([obj], studio_col)
     return obj
 
 
@@ -410,6 +415,17 @@ def _apply_agx_look(scene: bpy.types.Scene, look_name: str) -> None:
         pass
 
 
+def _resolve_eevee_engine_id(scene: bpy.types.Scene) -> str:
+    engine_prop = scene.render.bl_rna.properties.get("engine")
+    if engine_prop is not None:
+        enum_ids = {item.identifier for item in engine_prop.enum_items}
+        if "BLENDER_EEVEE" in enum_ids:
+            return "BLENDER_EEVEE"
+        if "BLENDER_EEVEE_NEXT" in enum_ids:
+            return "BLENDER_EEVEE_NEXT"
+    return "BLENDER_EEVEE_NEXT" if bpy.app.version < (5, 0, 0) else "BLENDER_EEVEE"
+
+
 def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
     """Applies a portable 4K Cycles showcase or 1080p EEVEE preview render preset."""
     scene = context.scene
@@ -431,7 +447,7 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
         return f"4K Cycles ({backend}, 128 adaptive samples, denoised, AgX)"
 
     if preset == "FAST_PREVIEW":
-        scene.render.engine = "BLENDER_EEVEE"
+        scene.render.engine = _resolve_eevee_engine_id(scene)
         scene.render.resolution_x = 1920
         scene.render.resolution_y = 1080
         scene.render.resolution_percentage = 100
@@ -492,7 +508,12 @@ def _is_material_shared_with_other_objects(mat: bpy.types.Material, part: bpy.ty
     return False
 
 
-def _ensure_isolated_part_materials(part: bpy.types.Object | None, *, is_glass: bool) -> None:
+def _ensure_isolated_part_materials(
+    part: bpy.types.Object | None,
+    *,
+    is_glass: bool,
+    require_normal_map: bool = False,
+) -> None:
     """Clones shared materials onto per-object slots so Selected Part tweaks never mutate sibling parts."""
     if part is None or part.type != "MESH":
         return
@@ -510,6 +531,8 @@ def _ensure_isolated_part_materials(part: bpy.types.Object | None, *, is_glass: 
             continue
         matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
         if not matches:
+            continue
+        if require_normal_map and _find_normal_map_node(mat) is None:
             continue
         if mat.get(PROP_PART_MAT_CLONE) == part.name:
             continue
@@ -637,13 +660,12 @@ def _snapshot_material_if_needed(mat: bpy.types.Material) -> dict[str, dict[str,
             "link": link_info,
         }
 
-    if "Normal" in bsdf.inputs and bsdf.inputs["Normal"].is_linked and bsdf.inputs["Normal"].links:
-        nm = bsdf.inputs["Normal"].links[0].from_node
-        if nm.type == "NORMAL_MAP" and "Strength" in nm.inputs:
-            snapshot["_normal_map"] = {
-                "node": nm.name,
-                "strength": float(nm.inputs["Strength"].default_value),
-            }
+    nm = _find_normal_map_node(mat)
+    if nm is not None:
+        snapshot["_normal_map"] = {
+            "node": nm.name,
+            "strength": float(nm.inputs["Strength"].default_value),
+        }
 
     mat[PROP_ORIG_MAT] = json.dumps(snapshot)
     return snapshot
@@ -759,11 +781,13 @@ def apply_detail_sharpness(
     """Reversibly scales Normal Map Strength on weapon materials to sharpen or soften surface detail."""
     if root is None:
         return 0
-    _ensure_isolated_part_materials(part_only, is_glass=False)
+    _ensure_isolated_part_materials(part_only, is_glass=False, require_normal_map=True)
     clamped = max(0.0, min(2.5, float(strength_mult)))
     updated = 0
     for mat in collect_item_materials(root, part_only=part_only):
         if not is_weapon_material(mat) or mat.node_tree is None:
+            continue
+        if _find_normal_map_node(mat) is None:
             continue
         snapshot = _snapshot_material_if_needed(mat)
         if snapshot is None or "_normal_map" not in snapshot:
@@ -951,6 +975,10 @@ def reset_single_material_property(
 
     if part_only is not None:
         _restore_part_isolated_materials(part_only, only_unmodified_clones=True)
+    else:
+        for obj in metadata.iter_subtree(root):
+            if PROP_ORIG_PART_MATS in obj:
+                _restore_part_isolated_materials(obj, only_unmodified_clones=True)
 
     return restored
 
@@ -1184,15 +1212,9 @@ class INSPECTEXPORT_OT_render_still(bpy.types.Operator):
         return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        if bpy.app.background:
-            self.report({"WARNING"}, "Interactive Render Image requires the Blender GUI")
-            return {"CANCELLED"}
         if context.scene.camera is None:
             root = metadata.resolve_active_item_root(context)
             setup_studio(context, root)
-        if not bpy.ops.render.render.poll():
-            self.report({"WARNING"}, "Render operator is unavailable in the current context")
-            return {"CANCELLED"}
         bpy.ops.render.render("INVOKE_DEFAULT")
         return {"FINISHED"}
 

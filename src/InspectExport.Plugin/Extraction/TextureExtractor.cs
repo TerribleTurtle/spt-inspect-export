@@ -174,7 +174,7 @@ internal sealed class TextureExtractor(ManualLogSource logger)
                         ? FormattableString.Invariant($"dzw:{opacityScale:F4}")
                         : "rgba";
             string tintTag = applyBaseTint
-                ? FormattableString.Invariant($":tint:{tintMaskTex?.Pointer ?? IntPtr.Zero}:{FormatVec3(colorVec3)}:{FormatVec3(baseTintLinear)}")
+                ? FormattableString.Invariant($":tint:{(tintMaskTex != null ? tintMaskTex.Pointer : IntPtr.Zero)}:{FormatVec3(colorVec3)}:{FormatVec3(baseTintLinear)}")
                 : string.Empty;
             string key = $"bc:{mainTex!.Pointer}:{alphaTag}{tintTag}";
 
@@ -383,10 +383,30 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         }
 
         // Emissive (including reticle _MarkTex for optic/collimator sights)
-        Texture? emissiveTex = GetTextureSafe(mat, "_EmissionMap") ?? (isReticle ? GetTextureSafe(mat, "_MarkTex") : null);
-        byte[]? emissivePng = null;
+        Texture? emissionMapTex = GetTextureSafe(mat, "_EmissionMap");
+        Texture? reticleMarkTex = emissionMapTex == null && isReticle ? GetTextureSafe(mat, "_MarkTex") : null;
+        Texture? emissiveTex = emissionMapTex != null ? emissionMapTex : reticleMarkTex;
         SysVector3? emissiveFactor = null;
-        if (emissiveTex != null)
+        bool hasEmissionColor = mat.HasProperty("_EmissionColor");
+        if (hasEmissionColor)
+        {
+            emissiveFactor = TryGetLinearColor(mat, "_EmissionColor", out SysVector4 ecLin)
+                && (ecLin.X > 1e-4f || ecLin.Y > 1e-4f || ecLin.Z > 1e-4f)
+                ? new SysVector3(ecLin.X, ecLin.Y, ecLin.Z)
+                : SysVector3.Zero;
+        }
+
+        // Reticle _MarkTex shaders may omit _EmissionColor or leave it black while tinting via baseColorFactor.
+        bool usedReticleColorFallback = false;
+        if (reticleMarkTex != null && (emissiveFactor is null || emissiveFactor == SysVector3.Zero))
+        {
+            emissiveFactor = new SysVector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
+            usedReticleColorFallback = true;
+        }
+
+        byte[]? emissivePng = null;
+        bool emissionActive = emissiveFactor is SysVector3 ef ? ef != SysVector3.Zero : emissiveTex != null;
+        if (emissionActive && emissiveTex != null)
         {
             RgbaImage? emImg = ReadTexture(emissiveTex, emissiveTex.width, emissiveTex.height);
             if (emImg is not null)
@@ -400,17 +420,9 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             }
         }
 
-        if (mat.HasProperty("_EmissionColor"))
+        if (usedReticleColorFallback && emissivePng is null)
         {
-            Color ec = mat.GetColor("_EmissionColor");
-            if (ec.r > 1e-4f || ec.g > 1e-4f || ec.b > 1e-4f)
-            {
-                emissiveFactor = new SysVector3(Math.Clamp(ec.r, 0f, 1f), Math.Clamp(ec.g, 0f, 1f), Math.Clamp(ec.b, 0f, 1f));
-            }
-        }
-        else if (isReticle && emissivePng is not null)
-        {
-            emissiveFactor = new SysVector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
+            emissiveFactor = null;
         }
 
         var extras = new InspectExportMaterialExtras(shaderName, renderQueue, texNames, floatNames, floatValues);
@@ -528,7 +540,8 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
         try
         {
-            return mat.GetTexture(propId);
+            Texture? tex = mat.GetTexture(propId);
+            return tex != null ? tex : null;
         }
         catch (Exception)
         {

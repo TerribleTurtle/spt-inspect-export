@@ -232,4 +232,50 @@ public sealed class VertexBufferDecoderTests
 
         Assert.Throws<ArgumentException>(() => VertexBufferDecoder.Decode(layout, [stream0], indexBytes));
     }
+
+    [Fact]
+    public void Decode_ExplicitOffset_ReadsPaddedAndReorderedAttributes_AndRejectsOutOfStrideOffset()
+    {
+        // Stride 28: [0..4) padding, [4..12) UV0 Float32x2, [12..16) padding, [16..28) Position Float32x3
+        const int vertexCount = 3;
+        var stream0 = new byte[vertexCount * 28];
+        Vector3[] expectedPos = [new(1f, 2f, 3f), new(4f, 5f, 6f), new(7f, 8f, 9f)];
+        Vector2[] expectedUv = [new(0.1f, 0.2f), new(0.3f, 0.4f), new(0.5f, 0.6f)];
+
+        for (int i = 0; i < vertexCount; i++)
+        {
+            int o = i * 28;
+            BinaryPrimitives.WriteSingleLittleEndian(stream0.AsSpan(o + 4, 4), expectedUv[i].X);
+            BinaryPrimitives.WriteSingleLittleEndian(stream0.AsSpan(o + 8, 4), expectedUv[i].Y);
+            BinaryPrimitives.WriteSingleLittleEndian(stream0.AsSpan(o + 16, 4), expectedPos[i].X);
+            BinaryPrimitives.WriteSingleLittleEndian(stream0.AsSpan(o + 20, 4), expectedPos[i].Y);
+            BinaryPrimitives.WriteSingleLittleEndian(stream0.AsSpan(o + 24, 4), expectedPos[i].Z);
+        }
+
+        var indexBytes = new byte[3 * 2];
+        BinaryPrimitives.WriteUInt16LittleEndian(indexBytes.AsSpan(0, 2), 0);
+        BinaryPrimitives.WriteUInt16LittleEndian(indexBytes.AsSpan(2, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(indexBytes.AsSpan(4, 2), 2);
+
+        var layout = new RawMeshBufferLayout(
+            VertexCount: vertexCount,
+            StreamStrides: [28],
+            Attributes:
+            [
+                new(MeshVertexAttribute.Position, VertexAttributeDataFormat.Float32, 3, Stream: 0, ExplicitOffset: 16),
+                new(MeshVertexAttribute.TexCoord0, VertexAttributeDataFormat.Float32, 2, Stream: 0, ExplicitOffset: 4),
+            ],
+            IndexFormat: MeshIndexFormat.UInt16,
+            SubMeshes: [new(IndexStart: 0, IndexCount: 3, BaseVertex: 0, MaterialIndex: 0)]);
+
+        DecodedMeshData decoded = VertexBufferDecoder.Decode(layout, [stream0], indexBytes);
+        Assert.Equal(expectedPos, decoded.Positions);
+        Assert.Equal(expectedUv, decoded.Uv0);
+
+        var outOfStrideLayout = layout with
+        {
+            Attributes = [new(MeshVertexAttribute.Position, VertexAttributeDataFormat.Float32, 3, Stream: 0, ExplicitOffset: 20)],
+        };
+        Assert.Throws<ArgumentException>(() => VertexBufferDecoder.Decode(outOfStrideLayout, [stream0], indexBytes));
+    }
 }

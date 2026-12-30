@@ -2,6 +2,7 @@ using BepInEx.Logging;
 using Comfort.Common;
 using Diz.Resources;
 using EFT.InventoryLogic;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using InspectExport.Core;
 using UnityEngine;
 
@@ -13,8 +14,11 @@ namespace InspectExport.Plugin.Extraction;
 /// </summary>
 internal sealed class BundleIndex(ManualLogSource logger)
 {
+    private const int MaxCachedBundles = 64;
+
     private readonly ManualLogSource _logger = logger;
     private readonly Dictionary<string, CachedBundleEntry> _parsedBundleCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _cacheOrder = new();
 
     public ItemBundleLookup CreateLookupForItem(Item? rootItem)
     {
@@ -79,30 +83,59 @@ internal sealed class BundleIndex(ManualLogSource logger)
         long writeTicks;
         try
         {
+            if (!File.Exists(diskPath))
+            {
+                return [];
+            }
+
             writeTicks = File.GetLastWriteTimeUtc(diskPath).Ticks;
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return [];
         }
 
         if (_parsedBundleCache.TryGetValue(diskPath, out CachedBundleEntry? cached) && cached.LastWriteUtcTicks == writeTicks)
         {
+            if (!ReferenceEquals(cached.OrderNode, _cacheOrder.Last))
+            {
+                _cacheOrder.Remove(cached.OrderNode);
+                _cacheOrder.AddLast(cached.OrderNode);
+            }
             return cached.Meshes;
         }
 
         try
         {
             IReadOnlyList<ParsedBundleMesh> meshes = UnityBundleMeshReader.ReadMeshesFromFile(diskPath);
-            _parsedBundleCache[diskPath] = new CachedBundleEntry(writeTicks, meshes);
+            StoreInCache(diskPath, writeTicks, meshes);
             return meshes;
         }
         catch (Exception ex)
         {
             _logger.LogWarning($"[BundleIndex] Failed to parse bundle '{diskPath}': {ex.GetType().Name}: {ex.Message}");
-            _parsedBundleCache[diskPath] = new CachedBundleEntry(writeTicks, []);
+            StoreInCache(diskPath, writeTicks, []);
             return [];
         }
+    }
+
+    private void StoreInCache(string diskPath, long writeTicks, IReadOnlyList<ParsedBundleMesh> meshes)
+    {
+        if (_parsedBundleCache.TryGetValue(diskPath, out CachedBundleEntry? existing))
+        {
+            _cacheOrder.Remove(existing.OrderNode);
+            _parsedBundleCache.Remove(diskPath);
+        }
+
+        while (_parsedBundleCache.Count >= MaxCachedBundles && _cacheOrder.First is not null)
+        {
+            string oldest = _cacheOrder.First.Value;
+            _cacheOrder.RemoveFirst();
+            _parsedBundleCache.Remove(oldest);
+        }
+
+        LinkedListNode<string> node = _cacheOrder.AddLast(diskPath);
+        _parsedBundleCache[diskPath] = new CachedBundleEntry(writeTicks, meshes, node);
     }
 
     private static EasyAssets? TryGetEasyAssets()
@@ -141,15 +174,50 @@ internal sealed class BundleIndex(ManualLogSource logger)
         }
 
         CompoundItem? compound = item.TryCast<CompoundItem>();
-        if (compound?.Slots is null)
+        if (compound is not null)
+        {
+            CollectSlotArrayKeys(compound.Slots, queue, visited);
+        }
+
+        Weapon? weapon = item.TryCast<Weapon>();
+        if (weapon is not null)
+        {
+            CollectSlotArrayKeys(weapon.Chambers, queue, visited);
+        }
+
+        CylinderMagazine? cylinderMag = item.TryCast<CylinderMagazine>();
+        if (cylinderMag is not null)
+        {
+            CollectSlotArrayKeys(cylinderMag.Camoras, queue, visited);
+        }
+
+        StackSlot? cartridges = item.TryCast<Magazine>()?.Cartridges ?? item.TryCast<AmmoBox>()?.Cartridges;
+        if (cartridges?._items is not null)
+        {
+            for (int i = 0; i < cartridges._items.Count; i++)
+            {
+                Item? ammo = cartridges._items[i];
+                if (ammo is not null)
+                {
+                    CollectItemPrefabKeys(ammo, queue, visited);
+                }
+            }
+        }
+    }
+
+    private static void CollectSlotArrayKeys(
+        Il2CppReferenceArray<Slot>? slots,
+        Queue<string> queue,
+        HashSet<string> visited)
+    {
+        if (slots is null)
         {
             return;
         }
 
-        for (int i = 0; i < compound.Slots.Length; i++)
+        for (int i = 0; i < slots.Length; i++)
         {
-            Slot? slot = compound.Slots[i];
-            Item? child = slot?.ContainedItem;
+            Item? child = slots[i]?.ContainedItem;
             if (child is not null)
             {
                 CollectItemPrefabKeys(child, queue, visited);
@@ -269,7 +337,10 @@ internal sealed class BundleIndex(ManualLogSource logger)
             || key.Contains("\\textures\\", StringComparison.OrdinalIgnoreCase);
     }
 
-    private sealed record CachedBundleEntry(long LastWriteUtcTicks, IReadOnlyList<ParsedBundleMesh> Meshes);
+    private sealed record CachedBundleEntry(
+        long LastWriteUtcTicks,
+        IReadOnlyList<ParsedBundleMesh> Meshes,
+        LinkedListNode<string> OrderNode);
 }
 
 internal sealed class ItemBundleLookup(
@@ -283,7 +354,7 @@ internal sealed class ItemBundleLookup(
     private readonly List<ParsedBundleMesh> _loadedPrimary = [];
     private readonly List<ParsedBundleMesh> _loadedFallback = [];
     private bool _primaryLoaded;
-    private bool _fallbackLoaded;
+    private int _nextFallbackIndex;
 
     public int PrimaryBundleCount => _primaryPaths.Count;
 
@@ -301,9 +372,41 @@ internal sealed class ItemBundleLookup(
             return match;
         }
 
-        EnsureFallbackLoaded();
-        return FindBestMatch(_loadedFallback, meshName, vertexCount, subMeshCount, firstIndexCount);
+        ParsedBundleMesh? weakFallback = null;
+
+        match = FindBestMatch(_loadedFallback, meshName, vertexCount, subMeshCount, firstIndexCount);
+        if (match is not null)
+        {
+            if (IsExactMatch(match, subMeshCount, firstIndexCount))
+            {
+                return match;
+            }
+
+            weakFallback = match;
+        }
+
+        while (_nextFallbackIndex < _fallbackPaths.Count)
+        {
+            IReadOnlyList<ParsedBundleMesh> bundleMeshes = _index.GetOrParseBundle(_fallbackPaths[_nextFallbackIndex++]);
+            _loadedFallback.AddRange(bundleMeshes);
+
+            match = FindBestMatch(bundleMeshes, meshName, vertexCount, subMeshCount, firstIndexCount);
+            if (match is not null)
+            {
+                if (IsExactMatch(match, subMeshCount, firstIndexCount))
+                {
+                    return match;
+                }
+
+                weakFallback ??= match;
+            }
+        }
+
+        return weakFallback;
     }
+
+    private static bool IsExactMatch(ParsedBundleMesh candidate, int subMeshCount, int firstIndexCount)
+        => candidate.SubMeshCount == subMeshCount && candidate.FirstSubMeshIndexCount == firstIndexCount;
 
     private void EnsurePrimaryLoaded()
     {
@@ -319,22 +422,8 @@ internal sealed class ItemBundleLookup(
         }
     }
 
-    private void EnsureFallbackLoaded()
-    {
-        if (_fallbackLoaded)
-        {
-            return;
-        }
-
-        _fallbackLoaded = true;
-        foreach (string path in _fallbackPaths)
-        {
-            _loadedFallback.AddRange(_index.GetOrParseBundle(path));
-        }
-    }
-
     private static ParsedBundleMesh? FindBestMatch(
-        List<ParsedBundleMesh> pool,
+        IReadOnlyList<ParsedBundleMesh> pool,
         string name,
         int vertexCount,
         int subMeshCount,

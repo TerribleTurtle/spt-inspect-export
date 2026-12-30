@@ -51,19 +51,12 @@ public sealed class CoordTransformTests
     }
 
     [Fact]
-    public void FlipWindingInPlace_SwapsSecondAndThirdVertexOfEachTriangle()
+    public void NormalizeSafe_ReturnsIdentityForZeroQuaternion_AndNormalizesNonUnitQuaternion()
     {
-        int[] indices = [0, 1, 2, 3, 4, 5];
-        CoordTransform.FlipWindingInPlace(indices);
+        Assert.Equal(Quaternion.Identity, CoordTransform.NormalizeSafe(new Quaternion(0f, 0f, 0f, 0f)));
 
-        Assert.Equal([0, 2, 1, 3, 5, 4], indices);
-    }
-
-    [Fact]
-    public void FlipWindingInPlace_ThrowsWhenNotMultipleOfThree()
-    {
-        int[] bad = [0, 1, 2, 3];
-        Assert.Throws<ArgumentException>(() => CoordTransform.FlipWindingInPlace(bad));
+        Quaternion normalized = CoordTransform.NormalizeSafe(new Quaternion(1f, 2f, 3f, 4f));
+        Assert.InRange(MathF.Abs(normalized.Length() - 1f), 0f, Tolerance);
     }
 
     [Fact]
@@ -95,8 +88,9 @@ public sealed class CoordTransformTests
         Matrix4x4 mGrandG = CoordTransform.ComposeMatrix(CoordTransform.MirrorTransform(grandChildUnity));
         Matrix4x4 mWorldG = mGrandG * mChildG * mParentG;
 
-        Matrix4x4 expectedWorldG = CoordTransform.MirrorMatrix(mWorldU);
-        AssertMatricesClose(expectedWorldG, mWorldG, Tolerance);
+        Matrix4x4 mirrorX = Matrix4x4.CreateScale(-1f, 1f, 1f);
+        Matrix4x4 expectedWorldG = mirrorX * mWorldU * mirrorX;
+        Assert.InRange(TestHelpers.MaxMatrixElementDiff(expectedWorldG, mWorldG), 0f, Tolerance);
 
         // Verify an arbitrary local point transforms identically under S * (M_u * p_u) == M_g * (S * p_u)
         var localPointU = new Vector3(0.37f, -0.81f, 0.52f);
@@ -139,25 +133,5 @@ public sealed class CoordTransformTests
         Assert.InRange(MathF.Abs(expected.X - actual.X), 0f, tol);
         Assert.InRange(MathF.Abs(expected.Y - actual.Y), 0f, tol);
         Assert.InRange(MathF.Abs(expected.Z - actual.Z), 0f, tol);
-    }
-
-    private static void AssertMatricesClose(Matrix4x4 expected, Matrix4x4 actual, float tol)
-    {
-        Assert.InRange(MathF.Abs(expected.M11 - actual.M11), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M12 - actual.M12), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M13 - actual.M13), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M14 - actual.M14), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M21 - actual.M21), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M22 - actual.M22), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M23 - actual.M23), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M24 - actual.M24), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M31 - actual.M31), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M32 - actual.M32), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M33 - actual.M33), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M34 - actual.M34), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M41 - actual.M41), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M42 - actual.M42), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M43 - actual.M43), 0f, tol);
-        Assert.InRange(MathF.Abs(expected.M44 - actual.M44), 0f, tol);
     }
 }

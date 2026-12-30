@@ -6,7 +6,6 @@ using InspectExport.Core;
 using SPTushonka.Reflection.Patching;
 using TMPro;
 using UnityEngine;
-using UnityEngine.Events;
 using UnityEngine.UI;
 
 namespace InspectExport.Plugin.Patches;
@@ -74,22 +73,13 @@ internal sealed class InspectPanelButtonPatch : ModulePatch
             exportButton = CreateCaptionExportButton(panel, captionPanel, closeButton, closeRect);
         }
 
-        if (exportButton.onClick.GetPersistentEventCount() > 0)
-        {
-            exportButton.onClick = new Button.ButtonClickedEvent();
-        }
-        else
-        {
-            exportButton.onClick.RemoveAllListeners();
-        }
+        exportButton.onClick = ExportButtonHelper.ResetAndBindClick(
+            exportButton.onClick,
+            static () => new Button.ButtonClickedEvent(),
+            () => panel != null ? panel._weaponPreview : null,
+            "Inspect");
 
-        exportButton.onClick.AddListener((UnityAction)(() => HandleExportClick(panel)));
-        exportButton.gameObject.SetActive(true);
-
-        CaptionButtonRepositioner repositioner =
-            exportButton.gameObject.GetComponent<CaptionButtonRepositioner>()
-            ?? exportButton.gameObject.AddComponent<CaptionButtonRepositioner>();
-        repositioner.Configure(captionPanel, closeRect, ButtonGap);
+        ExportButtonHelper.ActivateAndTrackPosition(exportButton.gameObject, captionPanel, closeRect, ButtonGap);
     }
 
     private static Button CreateCaptionExportButton(
@@ -190,19 +180,6 @@ internal sealed class InspectPanelButtonPatch : ModulePatch
 
         return sortPanel._button.image.sprite;
     }
-
-    private static void HandleExportClick(ItemSpecificationPanel panel)
-    {
-        try
-        {
-            WeaponPreview? preview = panel != null ? panel._weaponPreview : null;
-            Plugin.Coordinator.TryExportPreview(preview);
-        }
-        catch (Exception ex)
-        {
-            Plugin.Logger.LogError($"[InspectExport] Inspect export button click failed: {ex}");
-        }
-    }
 }
 
 /// <summary>
@@ -253,7 +230,7 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
         }
     }
 
-    internal void RepositionNow()
+    private void RepositionNow()
     {
         if (_container == null || _anchorSibling == null)
         {
