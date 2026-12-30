@@ -2,7 +2,7 @@
 
 Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for exporting and inspecting 3D items as self-contained `.glb` files.
 
-## Features (Phase 1 — SPT 5.0 `.glb` Exporter)
+## SPT 5.0 Exporter Features
 
 - **Target environment:** SPT 5.0 (`net10.0`, `BepInEx.Unity.IL2CPP`, EFT `1.3.5.1`, Unity `6000.5.7f1`) and Blender `4.2+` / `5.3+`.
 - **In-game export triggers:**
@@ -11,9 +11,9 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
   - **Hotkey:** `F9` (configurable via `F12` Configuration Manager; suppressed while typing in text inputs) targeting the most recently active 3D preview.
 - **Geometry & hierarchy:** Hybrid live preview + pure C# Unity `6000.5.7f1` `.bundle` mesh reader (supports vanilla and custom SPT mods), forces LOD0, skips `ShadowsOnly` and non-physical flashlight/laser VFX helper renderers, bakes `SkinnedMeshRenderer` gear to posed meshes, collapses Tarkov boilerplate wrappers, parents attachment sub-parts under each mod's primary mesh (keeping base weapon internals separate for exploded views), centers the root AABB at `(0, 0, 0)`, converts Unity coordinates/UVs to glTF right-handed (`mirror-X`, `v' = 1 - v`), and preserves both occupied and empty `mod_*` attachment sockets with exact pairwise relative transforms.
 - **Textures & materials:** Captures GPU textures via format-aware `RenderTexture` blits, unpacks DXT5nm/BC5/BC7-swizzled normal maps, maps EFT specular/gloss/tint shaders into Blender Principled BSDF (`KHR_materials_specular`, Blinn-Phong-to-GGX roughness, clean glass/optic `KHR_materials_transmission` + `KHR_materials_ior`), and embeds lossless RGB24/RGBA8 PNGs directly inside each `.glb`.
-- **Phase 2 metadata contract:** Stores item, slot (`slotId`, `slotPath`, `occupied`), and EFT shader metadata in root/node/material `extras.inspectExport` (`schemaVersion: 1`) using Blender-safe homogeneous arrays.
+- **Metadata contract:** Stores item, slot (`slotId`, `slotPath`, `occupied`), and EFT shader metadata in root/node/material `extras.inspectExport` (`schemaVersion: 1`) using Blender-safe homogeneous arrays.
 
-## Features (Phase 2 — Companion Blender 4.2+/5.3+ Extension)
+## Companion Blender Extension (`4.2+` / `5.3+`)
 
 - **Item & Quick Importer:** Scans `Downloads\InspectExport` in the `3D View -> N-panel -> Inspect Export` sidebar (and **File -> Import -> Inspect Export (.glb)**), supports one-click **Import Latest** / **Import Selected** / **Browse...**, auto-creates per-item Collections, styles `EMPTY` `mod_*` sockets cleanly (`PLAIN_AXES`, `0.015m`, hidden by default) without hiding `MESH` sockets, and keeps your weapon active with **Select Weapon**, **Center View**, a multi-item dropdown, and a **Solid / Mat / Render / Camera** quick bar.
 - **Exploded View & Part Visibility:** Per-item non-destructive **Explode** slider (`0.0..1.0`) persisting rest snapshots across `.blend` reloads (accurate under rotated `mod_*` parents) plus deterministic toggles for **Internals** (bolt, carrier, trigger pack), **Attachments**, **Glass**, and **Reticles**.
@@ -77,6 +77,10 @@ $blender = if ($env:BLENDER_PATH) { $env:BLENDER_PATH } else { "blender.exe" }
 & $blender --background --factory-startup --python tests/verify_glb_blender.py -- "<path-to-file.glb>" --allow-tiled-uvs
 & $blender --background --factory-startup --python tests/benchmark_glb_blender.py -- "<path-to-file.glb>"
 ```
+
+## License
+
+Licensed under the GNU General Public License v3.0 or later — see [LICENSE](LICENSE).
 
 ## How this is built
 
