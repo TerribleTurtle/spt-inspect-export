@@ -105,7 +105,9 @@ public static class GltfExportBuilder
             fallbackExtras: sceneDescriptor.RootExtras);
         AttachNodeAndChildren(sceneBuilder, sceneDescriptor.RootNode, rootNodeBuilder, materials, fallbackMaterial);
 
-        ModelRoot model = sceneBuilder.ToGltf2();
+        var gltfSettings = SceneBuilderSchema2Settings.Default;
+        gltfSettings.AllowArmatureDuplicatedNames = true;
+        ModelRoot model = sceneBuilder.ToGltf2(gltfSettings);
         model.Asset.Generator = "InspectExport";
         model.Asset.Extras = null; // Never emit asset.extras (dropped by Blender)
 
@@ -322,7 +324,7 @@ public static class GltfExportBuilder
         {
             return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
                 new VertexColor1Texture2(
-                    g.Colors![i],
+                    ClampColor(g.Colors![i]),
                     GetFlippedUv(g.Uv0, i),
                     GetFlippedUv(g.Uv1, i)));
         }
@@ -331,7 +333,7 @@ public static class GltfExportBuilder
         {
             return BuildMeshTyped(meshDesc, materials, fallbackMaterial, (i, g) =>
                 new VertexColor1Texture1(
-                    g.Colors![i],
+                    ClampColor(g.Colors![i]),
                     GetFlippedUv(g.Uv0, i)));
         }
 
@@ -426,7 +428,21 @@ public static class GltfExportBuilder
     }
 
     private static Vector2 GetFlippedUv(Vector2[]? uvs, int index)
-        => uvs is not null ? CoordTransform.FlipUv(uvs[index]) : Vector2.Zero;
+    {
+        if (uvs is null)
+        {
+            return Vector2.Zero;
+        }
+
+        Vector2 uv = CoordTransform.FlipUv(uvs[index]);
+        return new Vector2(float.IsFinite(uv.X) ? uv.X : 0f, float.IsFinite(uv.Y) ? uv.Y : 0f);
+    }
+
+    private static Vector4 ClampColor(Vector4 c) => new(
+        float.IsFinite(c.X) ? Math.Clamp(c.X, 0f, 1f) : 1f,
+        float.IsFinite(c.Y) ? Math.Clamp(c.Y, 0f, 1f) : 1f,
+        float.IsFinite(c.Z) ? Math.Clamp(c.Z, 0f, 1f) : 1f,
+        float.IsFinite(c.W) ? Math.Clamp(c.W, 0f, 1f) : 1f);
 
     private static JsonObject BuildNodeExtrasJson(InspectExportNodeExtras extras)
     {

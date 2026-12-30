@@ -66,8 +66,10 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             CollectedSceneResult collected = collector.Collect(rootObject, item, displayName);
             if (collected.ExportedMeshCount == 0)
             {
-                _logger.LogError(
-                    $"[InspectExport] Aborted export for '{displayName}': 0 meshes extracted (failed={meshExtractor.FailedCount}, skipped={collected.SkippedRendererCount}, primaryBundles={bundleLookup.PrimaryBundleCount}).");
+                string msg =
+                    $"Aborted export for '{displayName}': 0 meshes extracted (failed={meshExtractor.FailedCount}, skipped={collected.SkippedRendererCount}, primaryBundles={bundleLookup.PrimaryBundleCount}).";
+                _logger.LogError($"[InspectExport] {msg}");
+                WriteLastErrorLog(msg);
                 Notify($"InspectExport failed: no meshes extracted for {displayName}.");
                 return false;
             }
@@ -103,6 +105,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             }
 
             sw.Stop();
+            ClearLastErrorLog();
             string fileName = Path.GetFileName(outputPath);
             _logger.LogInfo(
                 $"[InspectExport] Exported '{fileName}' ({glbBytes.Length / 1024} KB) in {sw.ElapsedMilliseconds} ms | " +
@@ -116,7 +119,9 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
         catch (Exception ex)
         {
             _logger.LogError($"[InspectExport] Export failed: {ex}");
-            Notify($"InspectExport error: {ex.GetType().Name} (see BepInEx log)");
+            WriteLastErrorLog(ex.ToString());
+            string shortMsg = ex.Message.Length > 80 ? ex.Message[..80] : ex.Message;
+            Notify($"InspectExport error ({ex.GetType().Name}): {shortMsg}");
             return false;
         }
         finally
@@ -192,6 +197,46 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
 
         string result = sb.ToString().Trim('_');
         return string.IsNullOrEmpty(result) ? "exported_item" : result;
+    }
+
+    private static void WriteLastErrorLog(string details)
+    {
+        try
+        {
+            string dir = ExportConfig.ExportDirectory.Value;
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                dir = ExportConfig.ResolveDefaultExportDirectory();
+            }
+
+            Directory.CreateDirectory(dir);
+            string logPath = Path.Combine(dir, "last_error.log");
+            File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}]\n{details}\n", Encoding.UTF8);
+        }
+        catch (Exception)
+        {
+            // Ignore secondary logging failure
+        }
+    }
+
+    private static void ClearLastErrorLog()
+    {
+        try
+        {
+            string dir = ExportConfig.ExportDirectory.Value;
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                string logPath = Path.Combine(dir, "last_error.log");
+                if (File.Exists(logPath))
+                {
+                    File.Delete(logPath);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Best-effort cleanup
+        }
     }
 
     private static void Notify(string message)

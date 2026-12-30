@@ -137,6 +137,26 @@ public class UnityBundleMeshReaderTests
             rootExtras);
         byte[] glb = GltfExportBuilder.BuildGlb(scene);
         Assert.True(glb.Length > 1000);
+
+        // Stress-test ALL meshes of real M4A1 + SPEAR bundles through GltfExportBuilder
+        string m4Bundle = Path.Combine(streamingRoot, "assets", "content", "weapons", "m4a1", "client_assets.bundle");
+        if (File.Exists(m4Bundle))
+        {
+            IReadOnlyList<ParsedBundleMesh> m4Meshes = UnityBundleMeshReader.ReadMeshesFromFile(m4Bundle);
+            Assert.NotEmpty(m4Meshes);
+            var children = m4Meshes.Select((m, idx) => new ExportNodeDescriptor(
+                Name: $"mod_part_{idx}",
+                UnityLocalTransform: new LocalTransform(new Vector3(0.01f * idx, 0f, 0f), Quaternion.Identity, Vector3.One),
+                Mesh: new ExportMeshDescriptor(m.Name, m.Geometry),
+                Extras: new InspectExportNodeExtras("tpl", $"id_{idx}", $"mod_part_{idx}", $"root/mod_part_{idx}", true, "MeshRenderer"))).ToList();
+            var m4Scene = new ExportSceneDescriptor(
+                "m4a1_all",
+                new ExportNodeDescriptor("weapon_colt_m4a1", LocalTransform.Identity, null, rootExtras, children),
+                [new ExportMaterialDescriptor("mat0"), new ExportMaterialDescriptor("mat1")],
+                rootExtras);
+            byte[] m4Glb = GltfExportBuilder.BuildGlb(m4Scene);
+            Assert.True(m4Glb.Length > 10000);
+        }
     }
 
     private static void WriteVertex(byte[] vb, int index, Vector3 pos, Vector3 normal, Vector2 uv)

@@ -133,6 +133,35 @@ public sealed class GltfExportBuilderTests
     }
 
     [Fact]
+    public void BuildGlb_AllowsThreeOrMoreDuplicateModSocketNamesAcrossHierarchy()
+    {
+        var rootExtras = new InspectExportNodeExtras("tpl_root", "id_root", "root", "root", true, "None");
+        ExportNodeDescriptor MakeSocket(string slotPath, ExportNodeDescriptor? child = null) =>
+            new(
+                Name: "mod_muzzle",
+                UnityLocalTransform: LocalTransform.Identity,
+                Mesh: null,
+                Extras: new InspectExportNodeExtras("", "", "mod_muzzle", slotPath, child is not null, "None"),
+                Children: child is not null ? [child] : null);
+
+        var nestedMuzzle3 = MakeSocket("root/mod_muzzle/mod_muzzle/mod_muzzle");
+        var nestedMuzzle2 = MakeSocket("root/mod_muzzle/mod_muzzle", nestedMuzzle3);
+        var nestedMuzzle1 = MakeSocket("root/mod_muzzle", nestedMuzzle2);
+
+        var scene = new ExportSceneDescriptor(
+            "duplicate_sockets",
+            new ExportNodeDescriptor("weapon_root", LocalTransform.Identity, null, rootExtras, [nestedMuzzle1]),
+            [],
+            rootExtras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        Assert.True(glb.Length > 100);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+        Assert.Equal(3, model.LogicalNodes.Count(n => n.Name == "mod_muzzle"));
+    }
+
+    [Fact]
     public void BuildGlb_HandlesNullNormalsUv1AndVertexColors_AndRejectsMismatchedMaterialFloatArrays()
     {
         var geo = new DecodedMeshData(

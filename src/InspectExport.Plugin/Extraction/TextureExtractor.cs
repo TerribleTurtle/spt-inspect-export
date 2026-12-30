@@ -78,14 +78,15 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         var floatValues = new List<double>();
         foreach (string prop in KnownFloatProps)
         {
-            if (!mat.HasProperty(prop))
+            int propId = Shader.PropertyToID(prop);
+            if (!mat.HasFloat(propId))
             {
                 continue;
             }
 
             try
             {
-                float val = mat.GetFloat(prop);
+                float val = mat.GetFloat(propId);
                 if (float.IsFinite(val))
                 {
                     floatNames.Add(prop);
@@ -94,12 +95,12 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             }
             catch (Exception)
             {
-                // Ignore properties that exist as non-float types (e.g., vectors)
+                // Ignore shader property read failures
             }
         }
 
         MaterialAlphaMode alphaMode = DetermineAlphaMode(shaderName, renderType, renderQueue, mat);
-        float alphaCutoff = mat.HasProperty("_Cutoff") ? Math.Clamp(mat.GetFloat("_Cutoff"), 0f, 1f) : 0.5f;
+        float alphaCutoff = TryGetFloat(mat, "_Cutoff", out float cutoffVal) ? Math.Clamp(cutoffVal, 0f, 1f) : 0.5f;
 
         SysVector4 baseColorFactor = SysVector4.One;
         if (mat.HasProperty("_Color"))
@@ -136,7 +137,7 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         // Normal map
         Texture? bumpTex = GetTextureSafe(mat, "_BumpMap");
         byte[]? normalPng = null;
-        float normalScale = mat.HasProperty("_BumpScale") ? mat.GetFloat("_BumpScale") : 1f;
+        float normalScale = TryGetFloat(mat, "_BumpScale", out float bumpScaleVal) ? bumpScaleVal : 1f;
         if (bumpTex != null)
         {
             NormalMapEncoding encoding = DetectNormalEncoding(bumpTex);
@@ -159,7 +160,7 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             RgbaImage? mgImg = ReadTexture(metalGlossTex, metalGlossTex.width, metalGlossTex.height);
             if (mgImg is not null)
             {
-                float glossScale = mat.HasProperty("_GlossMapScale") ? mat.GetFloat("_GlossMapScale") : 1f;
+                float glossScale = TryGetFloat(mat, "_GlossMapScale", out float gsVal) ? gsVal : 1f;
                 byte[] packed = TextureChannelPacker.PackFromMetallicGlossMap(mgImg, glossScale, flipVertical: true);
                 metallicRoughnessPng = TextureChannelPacker.EncodePngRgba8(packed, mgImg.Width, mgImg.Height);
             }
@@ -188,8 +189,8 @@ internal sealed class TextureExtractor(ManualLogSource logger)
                 if (mainImg is not null || specImg is not null || glossImg is not null)
                 {
                     float glossiness = ResolveEftGlossiness(mat);
-                    float specularIntensity = mat.HasProperty("_Specularness")
-                        ? Math.Clamp(mat.GetFloat("_Specularness"), 0f, 1f)
+                    float specularIntensity = TryGetFloat(mat, "_Specularness", out float specIntVal)
+                        ? Math.Clamp(specIntVal, 0f, 1f)
                         : 0.5f;
                     SysVector3 specColor = new(0.5f, 0.5f, 0.5f);
                     if (mat.HasProperty("_SpecColor"))
@@ -213,8 +214,8 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
             if (!packedSpecular)
             {
-                metallicFactor = mat.HasProperty("_Metallic") ? Math.Clamp(mat.GetFloat("_Metallic"), 0f, 1f) : 0.1f;
-                float smoothness = mat.HasProperty("_Glossiness") ? Math.Clamp(mat.GetFloat("_Glossiness"), 0f, 1f) : 0.35f;
+                metallicFactor = TryGetFloat(mat, "_Metallic", out float mVal) ? Math.Clamp(mVal, 0f, 1f) : 0.1f;
+                float smoothness = TryGetFloat(mat, "_Glossiness", out float gVal) ? Math.Clamp(gVal, 0f, 1f) : 0.35f;
                 roughnessFactor = 1f - smoothness;
             }
         }
@@ -288,16 +289,20 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             readTex = new Texture2D(targetWidth, targetHeight, TextureFormat.RGBA32, false, !isSrgb);
             readTex.ReadPixels(new Rect(0, 0, targetWidth, targetHeight), 0, 0);
 
-            var pixels32 = readTex.GetPixels32();
-            var bytes = new byte[targetWidth * targetHeight * 4];
-            for (int i = 0; i < pixels32.Length; i++)
+            byte[] bytes = readTex.GetRawTextureData();
+            if (bytes.Length != targetWidth * targetHeight * 4)
             {
-                Color32 c = pixels32[i];
-                int o = i * 4;
-                bytes[o + 0] = c.r;
-                bytes[o + 1] = c.g;
-                bytes[o + 2] = c.b;
-                bytes[o + 3] = c.a;
+                var pixels32 = readTex.GetPixels32();
+                bytes = new byte[targetWidth * targetHeight * 4];
+                for (int i = 0; i < pixels32.Length; i++)
+                {
+                    Color32 c = pixels32[i];
+                    int o = i * 4;
+                    bytes[o + 0] = c.r;
+                    bytes[o + 1] = c.g;
+                    bytes[o + 2] = c.b;
+                    bytes[o + 3] = c.a;
+                }
             }
 
             var img = new RgbaImage(targetWidth, targetHeight, bytes);
@@ -328,19 +333,37 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
     private static Texture? GetTextureSafe(Material mat, string propName)
     {
-        if (!mat.HasProperty(propName))
+        int propId = Shader.PropertyToID(propName);
+        if (!mat.HasTexture(propId))
         {
             return null;
         }
 
         try
         {
-            return mat.GetTexture(propName);
+            return mat.GetTexture(propId);
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+    private static bool TryGetFloat(Material mat, string propName, out float value)
+    {
+        int propId = Shader.PropertyToID(propName);
+        if (mat.HasFloat(propId))
+        {
+            float v = mat.GetFloat(propId);
+            if (float.IsFinite(v))
+            {
+                value = v;
+                return true;
+            }
+        }
+
+        value = 0f;
+        return false;
     }
 
     private static NormalMapEncoding DetectNormalEncoding(Texture tex)
@@ -389,9 +412,9 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         }
 
         // Standard shader _Mode: 1 = Cutout, 2 = Fade, 3 = Transparent
-        if (shaderName.StartsWith("Standard", StringComparison.OrdinalIgnoreCase) && mat.HasProperty("_Mode"))
+        if (shaderName.StartsWith("Standard", StringComparison.OrdinalIgnoreCase) && TryGetFloat(mat, "_Mode", out float modeVal))
         {
-            int mode = Mathf.RoundToInt(mat.GetFloat("_Mode"));
+            int mode = Mathf.RoundToInt(modeVal);
             if (mode == 1) return MaterialAlphaMode.Mask;
             if (mode is 2 or 3) return MaterialAlphaMode.Blend;
         }
@@ -401,9 +424,9 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
     private static float ResolveEftGlossiness(Material mat)
     {
-        if (mat.HasProperty("_Glossiness"))
+        if (TryGetFloat(mat, "_Glossiness", out float glossVal))
         {
-            return Math.Clamp(mat.GetFloat("_Glossiness"), 0f, 1f);
+            return Math.Clamp(glossVal, 0f, 1f);
         }
 
         if (mat.HasProperty("_SpecVals"))
