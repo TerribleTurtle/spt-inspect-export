@@ -21,10 +21,12 @@ PROP_ORIG_MAT = "ie_orig_mat"
 PROP_HELPER_TAG = "ie_mat_helper"
 
 PROP_ITEM_ROUGHNESS_MULT = "ie_mat_roughness_mult"
+PROP_ITEM_DETAIL_SHARPNESS = "ie_mat_detail_sharpness"
 PROP_ITEM_GLASS_TRANS = "ie_mat_glass_transmission"
 PROP_ITEM_GLASS_OPACITY = "ie_mat_glass_opacity"
 
 DEFAULT_ROUGHNESS_MULT = 1.0
+DEFAULT_DETAIL_SHARPNESS = 1.0
 DEFAULT_GLASS_TRANS = 0.92
 DEFAULT_GLASS_OPACITY = 0.15
 
@@ -186,6 +188,7 @@ def _upsert_backdrop(
     obj.location = Vector((center.x, center.y, floor_z - 0.002))
     obj.rotation_euler = (0.0, 0.0, backdrop_yaw)
     obj.scale = Vector((scale, scale, scale))
+    obj.hide_select = True
     _ensure_linked_only_to(obj, studio_col)
     return obj
 
@@ -353,6 +356,7 @@ def setup_studio(context: bpy.types.Context, root: bpy.types.Object | None = Non
     cam_obj = _upsert_studio_camera(studio_col)
     context.scene.camera = cam_obj
     if target_root is not None:
+        metadata.remember_active_item(context, target_root)
         frame_active_item(context, target_root, camera=cam_obj)
     else:
         cam_obj.location = center + Vector((1.2, -1.6, 0.6))
@@ -438,8 +442,24 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
 # --- Reversible Material Helpers ---
 
 
-def collect_item_materials(root: bpy.types.Object | None) -> list[bpy.types.Material]:
-    """Collects unique non-None materials assigned to meshes in root's subtree."""
+def collect_item_materials(
+    root: bpy.types.Object | None,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> list[bpy.types.Material]:
+    """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
+    if part_only is not None and part_only.type == "MESH" and part_only.data is not None:
+        seen_part: set[int] = set()
+        part_mats: list[bpy.types.Material] = []
+        for mat in part_only.data.materials:
+            if mat is None:
+                continue
+            ptr = mat.as_pointer()
+            if ptr not in seen_part:
+                seen_part.add(ptr)
+                part_mats.append(mat)
+        return part_mats
+
     if root is None:
         return []
     seen: set[int] = set()
@@ -455,6 +475,24 @@ def collect_item_materials(root: bpy.types.Object | None) -> list[bpy.types.Mate
                 seen.add(ptr)
                 mats.append(mat)
     return mats
+
+
+def resolve_material_scope_target(
+    context: bpy.types.Context | None,
+    root: bpy.types.Object | None,
+) -> bpy.types.Object | None:
+    """Returns the selected MESH part when scope is PART, or None to edit the whole item."""
+    if context is None or root is None:
+        return None
+    state = getattr(context.scene, "inspect_export", None)
+    if state is None or getattr(state, "material_target_scope", "ITEM") != "PART":
+        return None
+    active = getattr(context, "active_object", None)
+    if active is None or active.type != "MESH":
+        return None
+    if metadata.resolve_item_root(active) != root:
+        return None
+    return active
 
 
 def is_glass_material(mat: bpy.types.Material) -> bool:
@@ -497,6 +535,14 @@ def _snapshot_material_if_needed(mat: bpy.types.Material) -> dict[str, dict[str,
             "default_value": float(sock.default_value),
             "link": link_info,
         }
+
+    if "Normal" in bsdf.inputs and bsdf.inputs["Normal"].is_linked and bsdf.inputs["Normal"].links:
+        nm = bsdf.inputs["Normal"].links[0].from_node
+        if nm.type == "NORMAL_MAP" and "Strength" in nm.inputs:
+            snapshot["_normal_map"] = {
+                "node": nm.name,
+                "strength": float(nm.inputs["Strength"].default_value),
+            }
 
     mat[PROP_ORIG_MAT] = json.dumps(snapshot)
     return snapshot
@@ -577,12 +623,17 @@ def _apply_socket_adjustment(
     return True
 
 
-def apply_weapon_roughness(root: bpy.types.Object | None, multiplier: float) -> int:
+def apply_weapon_roughness(
+    root: bpy.types.Object | None,
+    multiplier: float,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> int:
     if root is None:
         return 0
     clamped = max(0.1, min(3.0, float(multiplier)))
     updated = 0
-    for mat in collect_item_materials(root):
+    for mat in collect_item_materials(root, part_only=part_only):
         if not is_weapon_material(mat):
             continue
         if _apply_socket_adjustment(
@@ -592,17 +643,50 @@ def apply_weapon_roughness(root: bpy.types.Object | None, multiplier: float) -> 
             clamped,
             unlinked_multiply=True,
         ):
+            mat[PROP_ITEM_ROUGHNESS_MULT] = clamped
             updated += 1
-    root[PROP_ITEM_ROUGHNESS_MULT] = clamped
     return updated
 
 
-def apply_glass_transmission(root: bpy.types.Object | None, transmission: float) -> int:
+def apply_detail_sharpness(
+    root: bpy.types.Object | None,
+    strength_mult: float,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> int:
+    """Reversibly scales Normal Map Strength on weapon materials to sharpen or soften surface detail."""
+    if root is None:
+        return 0
+    clamped = max(0.0, min(2.5, float(strength_mult)))
+    updated = 0
+    for mat in collect_item_materials(root, part_only=part_only):
+        if not is_weapon_material(mat) or mat.node_tree is None:
+            continue
+        snapshot = _snapshot_material_if_needed(mat)
+        if snapshot is None or "_normal_map" not in snapshot:
+            continue
+        nm_info = snapshot["_normal_map"]
+        nm_node = mat.node_tree.nodes.get(str(nm_info.get("node", "")))
+        if nm_node is None or "Strength" not in nm_node.inputs:
+            continue
+        orig_strength = float(nm_info.get("strength", 1.0))
+        nm_node.inputs["Strength"].default_value = max(0.0, orig_strength * clamped)
+        mat[PROP_ITEM_DETAIL_SHARPNESS] = clamped
+        updated += 1
+    return updated
+
+
+def apply_glass_transmission(
+    root: bpy.types.Object | None,
+    transmission: float,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> int:
     if root is None:
         return 0
     clamped = max(0.0, min(1.0, float(transmission)))
     updated = 0
-    for mat in collect_item_materials(root):
+    for mat in collect_item_materials(root, part_only=part_only):
         if not is_glass_material(mat):
             continue
         if _apply_socket_adjustment(
@@ -612,17 +696,22 @@ def apply_glass_transmission(root: bpy.types.Object | None, transmission: float)
             clamped,
             unlinked_multiply=False,
         ):
+            mat[PROP_ITEM_GLASS_TRANS] = clamped
             updated += 1
-    root[PROP_ITEM_GLASS_TRANS] = clamped
     return updated
 
 
-def apply_glass_opacity(root: bpy.types.Object | None, opacity: float) -> int:
+def apply_glass_opacity(
+    root: bpy.types.Object | None,
+    opacity: float,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> int:
     if root is None:
         return 0
     clamped = max(0.0, min(1.0, float(opacity)))
     updated = 0
-    for mat in collect_item_materials(root):
+    for mat in collect_item_materials(root, part_only=part_only):
         if not is_glass_material(mat):
             continue
         if _apply_socket_adjustment(
@@ -632,18 +721,45 @@ def apply_glass_opacity(root: bpy.types.Object | None, opacity: float) -> int:
             clamped,
             unlinked_multiply=False,
         ):
+            mat[PROP_ITEM_GLASS_OPACITY] = clamped
             updated += 1
-    root[PROP_ITEM_GLASS_OPACITY] = clamped
     return updated
 
 
-def get_item_material_slider(root: bpy.types.Object | None, prop_key: str, default: float) -> float:
-    if root is None or prop_key not in root:
+def get_scope_material_slider(
+    root: bpy.types.Object | None,
+    prop_key: str,
+    default: float,
+    *,
+    is_glass: bool,
+    part_only: bpy.types.Object | None = None,
+) -> float:
+    """Reads live slider value directly from the first matching material in scope so PART/ITEM never desync."""
+    for mat in collect_item_materials(root, part_only=part_only):
+        matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
+        if not matches:
+            continue
+        if prop_key in mat:
+            try:
+                return float(mat[prop_key])
+            except (TypeError, ValueError):
+                return default
         return default
-    try:
-        return float(root[prop_key])
-    except (TypeError, ValueError):
-        return default
+    return default
+
+
+def count_parts_sharing_materials(root: bpy.types.Object, part: bpy.types.Object) -> int:
+    """Returns how many mesh objects in root share at least one material with part."""
+    part_ptrs = {m.as_pointer() for m in collect_item_materials(root, part_only=part)}
+    if not part_ptrs:
+        return 0
+    count = 0
+    for obj in metadata.iter_subtree(root):
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        if any(m is not None and m.as_pointer() in part_ptrs for m in obj.data.materials):
+            count += 1
+    return count
 
 
 def reset_item_materials(root: bpy.types.Object | None) -> int:
@@ -669,7 +785,14 @@ def reset_item_materials(root: bpy.types.Object | None) -> int:
                     tree.nodes.remove(node)
 
             for sock_name, sock_info in snapshot.items():
-                if sock_name not in bsdf.inputs or not isinstance(sock_info, dict):
+                if not isinstance(sock_info, dict):
+                    continue
+                if sock_name == "_normal_map":
+                    nm_node = tree.nodes.get(str(sock_info.get("node", "")))
+                    if nm_node is not None and "Strength" in nm_node.inputs:
+                        nm_node.inputs["Strength"].default_value = float(sock_info.get("strength", 1.0))
+                    continue
+                if sock_name not in bsdf.inputs:
                     continue
                 bsdf_input = bsdf.inputs[sock_name]
                 for existing_link in list(bsdf_input.links):
@@ -690,10 +813,14 @@ def reset_item_materials(root: bpy.types.Object | None) -> int:
             restored += 1
 
         del mat[PROP_ORIG_MAT]
-
-    for key in (PROP_ITEM_ROUGHNESS_MULT, PROP_ITEM_GLASS_TRANS, PROP_ITEM_GLASS_OPACITY):
-        if key in root:
-            del root[key]
+        for key in (
+            PROP_ITEM_ROUGHNESS_MULT,
+            PROP_ITEM_DETAIL_SHARPNESS,
+            PROP_ITEM_GLASS_TRANS,
+            PROP_ITEM_GLASS_OPACITY,
+        ):
+            if key in mat:
+                del mat[key]
 
     return restored
 
@@ -776,9 +903,76 @@ class INSPECTEXPORT_OT_apply_render_preset(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class INSPECTEXPORT_OT_set_viewport_shading(bpy.types.Operator):
+    bl_idname = "inspect_export.set_viewport_shading"
+    bl_label = "Viewport Shading"
+    bl_description = "Switch 3D Viewport display between Solid, Material Preview, and Rendered"
+
+    mode: EnumProperty(
+        name="Mode",
+        items=(
+            ("SOLID", "Solid", "Fast untextured solid shading"),
+            ("MATERIAL", "Material", "Textured material preview"),
+            ("RENDERED", "Rendered", "Live studio lighting preview"),
+        ),
+        default="RENDERED",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        space = getattr(context, "space_data", None)
+        if space is not None and space.type == "VIEW_3D":
+            space.shading.type = self.mode
+            return {"FINISHED"}
+        self.report({"WARNING"}, "Open a 3D Viewport to change viewport shading")
+        return {"CANCELLED"}
+
+
+class INSPECTEXPORT_OT_toggle_camera_view(bpy.types.Operator):
+    bl_idname = "inspect_export.toggle_camera_view"
+    bl_label = "Camera View"
+    bl_description = "Look through the studio camera (or return to free orbit)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        cam = context.scene.camera or _find_studio_object("camera")
+        if cam is None:
+            root = metadata.resolve_active_item_root(context)
+            setup_studio(context, root)
+            cam = context.scene.camera
+        elif context.scene.camera != cam:
+            context.scene.camera = cam
+
+        region_3d = getattr(context, "region_data", None)
+        if region_3d is not None:
+            region_3d.view_perspective = "PERSP" if region_3d.view_perspective == "CAMERA" else "CAMERA"
+        return {"FINISHED"}
+
+
+class INSPECTEXPORT_OT_render_still(bpy.types.Operator):
+    bl_idname = "inspect_export.render_still"
+    bl_label = "Render Image (F12)"
+    bl_description = "Render a crisp still image through the studio camera"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if bpy.app.background:
+            self.report({"WARNING"}, "Interactive Render Image requires the Blender GUI")
+            return {"CANCELLED"}
+        if context.scene.camera is None:
+            root = metadata.resolve_active_item_root(context)
+            setup_studio(context, root)
+        if not bpy.ops.render.render.poll():
+            self.report({"WARNING"}, "Render operator is unavailable in the current context")
+            return {"CANCELLED"}
+        bpy.ops.render.render("INVOKE_DEFAULT")
+        return {"FINISHED"}
+
+
 CLASSES = (
     INSPECTEXPORT_OT_setup_studio,
     INSPECTEXPORT_OT_frame_active_item,
     INSPECTEXPORT_OT_apply_render_preset,
+    INSPECTEXPORT_OT_set_viewport_shading,
+    INSPECTEXPORT_OT_toggle_camera_view,
+    INSPECTEXPORT_OT_render_still,
     INSPECTEXPORT_OT_reset_materials,
 )

@@ -332,6 +332,7 @@ def set_item_explode_factor(
         obj.location = rest + vec * clamped
 
     root[PROP_EXPLODE_FACTOR] = clamped
+    metadata.remember_active_item(context, root)
     if context is not None and getattr(context, "view_layer", None) is not None:
         context.view_layer.update()
     return clamped
@@ -386,6 +387,7 @@ class INSPECTEXPORT_OT_toggle_visibility(bpy.types.Operator):
             self.report({"WARNING"}, "Select an InspectExport item first")
             return {"CANCELLED"}
 
+        metadata.remember_active_item(context, root)
         visible, count = set_category_visibility(root, self.category, action=self.action)
         if count == 0:
             self.report({"INFO"}, f"No matching objects for {self.category.replace('_', ' ').title()}")

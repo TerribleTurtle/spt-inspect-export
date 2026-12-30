@@ -118,6 +118,10 @@ def import_glb_file(
 
     style_socket_empties(root, show_sockets=show_sockets)
 
+    state = getattr(context.scene, "inspect_export", None)
+    if state is not None:
+        state.active_item_name = root.name
+
     metadata.select_only_object(context, root)
     context.view_layer.update()
 
@@ -125,6 +129,54 @@ def import_glb_file(
 
     sockets.sync_socket_list(context, root)
     return root
+
+
+class INSPECTEXPORT_OT_select_item_root(bpy.types.Operator):
+    bl_idname = "inspect_export.select_item_root"
+    bl_label = "Select Weapon"
+    bl_description = "Select the entire weapon/item root (press G to move, R to rotate)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            self.report({"WARNING"}, "No imported InspectExport item found in scene")
+            return {"CANCELLED"}
+
+        metadata.remember_active_item(context, root)
+        metadata.select_only_object(context, root)
+        from . import sockets
+
+        sockets.sync_socket_list(context, root)
+        self.report({"INFO"}, f"Selected whole item '{metadata.strip_blender_dup_suffix(root.name)}'")
+        return {"FINISHED"}
+
+
+class INSPECTEXPORT_OT_cycle_item(bpy.types.Operator):
+    bl_idname = "inspect_export.cycle_item"
+    bl_label = "Next Item"
+    bl_description = "Switch active control to the next imported InspectExport item in the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        roots = metadata.list_scene_item_roots(context)
+        if not roots:
+            self.report({"WARNING"}, "No imported InspectExport items in scene")
+            return {"CANCELLED"}
+
+        current = metadata.resolve_active_item_root(context)
+        next_idx = 0
+        if current in roots:
+            next_idx = (roots.index(current) + 1) % len(roots)
+        target = roots[next_idx]
+
+        context.scene.inspect_export.active_item_name = target.name
+        metadata.select_only_object(context, target)
+        from . import sockets
+
+        sockets.sync_socket_list(context, target)
+        self.report({"INFO"}, f"Active item: {metadata.strip_blender_dup_suffix(target.name)}")
+        return {"FINISHED"}
 
 
 class INSPECTEXPORT_OT_refresh_exports(bpy.types.Operator):
@@ -233,6 +285,8 @@ class INSPECTEXPORT_OT_import_file(bpy.types.Operator, ImportHelper):
 
 
 CLASSES = (
+    INSPECTEXPORT_OT_select_item_root,
+    INSPECTEXPORT_OT_cycle_item,
     INSPECTEXPORT_OT_refresh_exports,
     INSPECTEXPORT_OT_import_latest,
     INSPECTEXPORT_OT_import_selected,

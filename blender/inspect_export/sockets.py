@@ -29,6 +29,7 @@ def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None =
         entry = state.socket_items.add()
         entry.object_name = sock.name
         entry.display_name = metadata.format_socket_display_name(sock)
+        entry.short_label = metadata.format_socket_short_label(sock)
         entry.slot_path = metadata.compute_live_slot_path(sock, target_root)
         entry.occupied = metadata.is_socket_occupied_live(sock)
         entry.socket_type = sock.type
@@ -335,12 +336,14 @@ class INSPECTEXPORT_OT_refresh_sockets(bpy.types.Operator):
     bl_description = "Scan active item hierarchy for live mod_* sockets"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        root = metadata.resolve_active_item_root(context)
-        count = sync_socket_list(context, root)
-        if root is None:
+        active_root = metadata.resolve_active_item_root(context)
+        if active_root is not None:
+            metadata.remember_active_item(context, active_root)
+        count = sync_socket_list(context, active_root)
+        if active_root is None:
             self.report({"WARNING"}, "Select an InspectExport item first")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Found {count} mod_* socket(s) on {metadata.strip_blender_dup_suffix(root.name)}")
+        self.report({"INFO"}, f"Found {count} mod_* socket(s) on {metadata.strip_blender_dup_suffix(active_root.name)}")
         return {"FINISHED"}
 
 
@@ -389,6 +392,7 @@ class INSPECTEXPORT_OT_toggle_sockets(bpy.types.Operator):
             self.report({"WARNING"}, "Select an InspectExport item first")
             return {"CANCELLED"}
 
+        metadata.remember_active_item(context, root)
         visible, count = toggle_empty_sockets(root, action=self.action)
         state_word = "Shown" if visible else "Hidden"
         self.report({"INFO"}, f"{state_word} {count} EMPTY mod_* socket(s)")
@@ -412,8 +416,12 @@ class INSPECTEXPORT_OT_detach_attachment(bpy.types.Operator):
         target = context.active_object
         active_root = metadata.resolve_active_item_root(context)
 
-        # Only fall back to the highlighted UIList socket when no mounted part is active (i.e. root or nothing active)
-        if target is None or (active_root is not None and target == active_root):
+        # Only fall back to the highlighted UIList socket when no mounted part on active_root is selected
+        # (i.e. nothing selected, root itself selected, or a non-weapon object like a studio light/camera)
+        if target is None or (
+            active_root is not None
+            and (target == active_root or metadata.resolve_item_root(target) != active_root)
+        ):
             if active_root is not None and state.socket_root_name != active_root.name:
                 sync_socket_list(context, active_root)
                 self.report(
@@ -424,6 +432,9 @@ class INSPECTEXPORT_OT_detach_attachment(bpy.types.Operator):
             listed = get_active_listed_socket(context)
             if listed is not None:
                 target = listed
+
+        if active_root is not None:
+            metadata.remember_active_item(context, active_root)
 
         detached, message = detach_attachment(
             context,

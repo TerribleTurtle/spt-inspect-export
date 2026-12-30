@@ -484,14 +484,40 @@ def test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb: Path) -> Non
     assert len(bpy.data.objects) == obj_count_1, "Second setup_studio call created duplicate objects"
     assert sorted(o.name for o in studio_col_2.objects) == studio_objs_1
 
-    # Verify cyclorama backdrop is rotated to face the camera cleanly (local +Y aligns with camera forward XY)
+    # Verify cyclorama backdrop is non-selectable and rotated to face the camera cleanly
     backdrop = lookdev._find_studio_object("backdrop")
     assert backdrop is not None
+    assert backdrop.hide_select is True, "Backdrop must be non-selectable to prevent accidental viewport misclicks"
     backdrop_wall_dir = (backdrop.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
     cam_forward_xy = Vector((-lookdev.STUDIO_VIEW_DIR.x, -lookdev.STUDIO_VIEW_DIR.y, 0.0)).normalized()
     assert backdrop_wall_dir.dot(cam_forward_xy) > 0.999, (
         f"Backdrop wall must align with camera forward XY: wall={backdrop_wall_dir}, cam={cam_forward_xy}"
     )
+
+    # Clicking camera / empty space must still resolve the weapon via persistent active_item_name fallback
+    cam_obj = bpy.context.scene.camera
+    assert cam_obj is not None
+    metadata.select_only_object(bpy.context, cam_obj)
+    assert metadata.resolve_active_item_root(bpy.context) == g3_root
+
+    # Detach while camera is active must fall back cleanly to the highlighted UIList socket (mod_sight_rear)
+    sight_idx = next(
+        i for i, item in enumerate(bpy.context.scene.inspect_export.socket_items)
+        if item.display_name == "mod_sight_rear"
+    )
+    bpy.context.scene.inspect_export.socket_index = sight_idx
+    res_cam_detach = bpy.ops.inspect_export.detach_attachment()
+    assert "FINISHED" in res_cam_detach, "Detach while camera is active must fall back to highlighted socket"
+
+    # Headless viewport/render operators must never crash outside GUI 3D View
+    assert "CANCELLED" in bpy.ops.inspect_export.set_viewport_shading(mode="RENDERED")
+    assert "FINISHED" in bpy.ops.inspect_export.toggle_camera_view()
+    assert "CANCELLED" in bpy.ops.inspect_export.render_still()
+
+    res_select = bpy.ops.inspect_export.select_item_root()
+    assert "FINISHED" in res_select
+    assert bpy.context.view_layer.objects.active == g3_root
+    assert "FINISHED" in bpy.ops.inspect_export.cycle_item()
 
     # Verify 4K Cycles and 1080p EEVEE render presets
     summary_4k = lookdev.apply_render_preset(bpy.context, "SHOWCASE_4K")
@@ -570,18 +596,24 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
 
     # Apply tweaks via active-item UI properties (twice to verify helper node reuse, not duplication)
     bpy.context.view_layer.objects.active = g3_root
+    bpy.context.scene.inspect_export.material_target_scope = "ITEM"
+    weapon_nm = weapon_bsdf.inputs["Normal"].links[0].from_node
+    orig_nm_strength = float(weapon_nm.inputs["Strength"].default_value)
+
     bpy.context.scene.inspect_export.weapon_roughness_mult = 1.4
     bpy.context.scene.inspect_export.weapon_roughness_mult = 0.75
+    bpy.context.scene.inspect_export.detail_sharpness = 1.8
     bpy.context.scene.inspect_export.glass_transmission = 0.5
     bpy.context.scene.inspect_export.glass_opacity = 0.4
 
-    # Weapon Roughness must have spliced exactly 1 tagged clamped MULTIPLY Math node
+    # Weapon Roughness must have spliced exactly 1 tagged clamped MULTIPLY Math node + scaled Normal Map Strength
     weapon_helpers = [n for n in weapon_mat.node_tree.nodes if lookdev.PROP_HELPER_TAG in n]
     assert len(weapon_helpers) == 1
     assert weapon_bsdf.inputs["Roughness"].links[0].from_node == weapon_helpers[0]
     assert weapon_helpers[0].type == "MATH" and weapon_helpers[0].operation == "MULTIPLY"
     assert weapon_helpers[0].use_clamp is True
     assert abs(float(weapon_helpers[0].inputs[1].default_value) - 0.75) < 1e-6
+    assert abs(float(weapon_nm.inputs["Strength"].default_value) - orig_nm_strength * 1.8) < 1e-5
 
     # Unlinked OpticGlass updated default_values; linked DepthZwrite Alpha spliced a tagged Math node
     assert abs(float(glass_bsdf.inputs["Transmission Weight"].default_value) - 0.5) < 1e-6
@@ -603,6 +635,7 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
         weapon_bsdf.inputs["Roughness"].links[0].from_node.name,
         weapon_bsdf.inputs["Roughness"].links[0].from_socket.identifier,
     ) == orig_weapon_rough_from
+    assert abs(float(weapon_nm.inputs["Strength"].default_value) - orig_nm_strength) < 1e-6
     assert abs(float(glass_bsdf.inputs["Transmission Weight"].default_value) - orig_glass_trans) < 1e-6
     assert abs(float(glass_bsdf.inputs["Alpha"].default_value) - orig_glass_alpha) < 1e-6
     assert dzw_bsdf.inputs["Alpha"].is_linked
@@ -610,6 +643,28 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
         dzw_bsdf.inputs["Alpha"].links[0].from_node.name,
         dzw_bsdf.inputs["Alpha"].links[0].from_socket.identifier,
     ) == orig_dzw_alpha_from
+
+
+    # Verify PART -> ITEM -> PART slider readout sync (stored on Material, zero stale cache!)
+    bpy.context.scene.inspect_export.material_target_scope = "PART"
+    metadata.select_only_object(bpy.context, dzw_obj)
+    bpy.context.scene.inspect_export.glass_opacity = 0.25
+    assert abs(bpy.context.scene.inspect_export.glass_opacity - 0.25) < 1e-6
+    dzw_helpers_after = [n for n in dzw_mat.node_tree.nodes if lookdev.PROP_HELPER_TAG in n]
+    assert len(dzw_helpers_after) == 1
+    assert abs(float(dzw_helpers_after[0].inputs[1].default_value) - 0.25) < 1e-6
+    assert abs(float(glass_bsdf.inputs["Alpha"].default_value) - orig_glass_alpha) < 1e-6, (
+        "Selected Part scope must not alter unrelated materials on other parts"
+    )
+    bpy.context.scene.inspect_export.material_target_scope = "ITEM"
+    bpy.context.scene.inspect_export.glass_opacity = 0.6
+    bpy.context.scene.inspect_export.material_target_scope = "PART"
+    assert abs(bpy.context.scene.inspect_export.glass_opacity - 0.6) < 1e-6, (
+        "PART slider must reflect live value written during ITEM scope"
+    )
+    assert lookdev.reset_item_materials(g3_root) == 2
+    assert lookdev.PROP_ORIG_MAT not in dzw_mat
+    bpy.context.scene.inspect_export.material_target_scope = "ITEM"
 
 
 def main() -> int:

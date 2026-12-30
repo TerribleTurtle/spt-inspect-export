@@ -72,7 +72,7 @@ def is_mod_socket(obj: bpy.types.Object) -> bool:
 
 
 def is_item_root_candidate(obj: bpy.types.Object) -> bool:
-    """True when obj carries non-socket root inspectExport metadata."""
+    """True when obj carries top-level (non-socket, non-subpart) root inspectExport metadata."""
     if is_mod_socket(obj):
         return False
 
@@ -81,7 +81,8 @@ def is_item_root_candidate(obj: bpy.types.Object) -> bool:
         return False
 
     slot_id = get_extra_str(extras, "slotId").strip().lower()
-    return slot_id in ("", "root")
+    slot_path = get_extra_str(extras, "slotPath").strip().lower()
+    return slot_id in ("", "root") and slot_path in ("", "root")
 
 
 def resolve_item_root(obj: bpy.types.Object | None) -> bpy.types.Object | None:
@@ -110,8 +111,35 @@ def resolve_item_root(obj: bpy.types.Object | None) -> bpy.types.Object | None:
     return best_root if best_root is not None else highest_with_extras
 
 
+def list_scene_item_roots(context: bpy.types.Context | None) -> list[bpy.types.Object]:
+    """Returns all top-level InspectExport item roots in the active scene, sorted by name."""
+    if context is None or getattr(context, "scene", None) is None:
+        return []
+    roots = [
+        obj
+        for obj in context.scene.objects
+        if obj.parent is None and is_item_root_candidate(obj)
+    ]
+    roots.sort(key=lambda o: o.name)
+    return roots
+
+
+def remember_active_item(context: bpy.types.Context | None, root: bpy.types.Object | None) -> None:
+    """Records root as the last active InspectExport item so clicking lights/camera never jumps weapons."""
+    if context is None or root is None:
+        return
+    scene = getattr(context, "scene", None)
+    state = getattr(scene, "inspect_export", None) if scene is not None else None
+    if state is not None and is_item_root_candidate(root):
+        state.active_item_name = root.name
+
+
 def resolve_active_item_root(context: bpy.types.Context | None) -> bpy.types.Object | None:
-    """Resolves the InspectExport item root for the active object (or single selected fallback)."""
+    """Resolves the active InspectExport item root with persistent fallback.
+
+    Checks active object -> selected objects -> remembered active_item_name -> first scene item
+    so clicking lights, camera, or empty space never blanks out the sidebar.
+    """
     if context is None:
         return None
 
@@ -119,17 +147,30 @@ def resolve_active_item_root(context: bpy.types.Context | None) -> bpy.types.Obj
     if active is None and getattr(context, "view_layer", None) is not None:
         active = context.view_layer.objects.active
 
-    root = resolve_item_root(active)
-    if root is not None:
-        return root
+    active_resolved = resolve_item_root(active)
+    if active_resolved is not None and is_item_root_candidate(active_resolved):
+        return active_resolved
 
     selected = getattr(context, "selected_objects", None) or ()
     for candidate in selected:
         root = resolve_item_root(candidate)
-        if root is not None:
+        if root is not None and is_item_root_candidate(root):
             return root
 
-    return None
+    scene = getattr(context, "scene", None)
+    if scene is not None:
+        state = getattr(scene, "inspect_export", None)
+        remembered_name = str(getattr(state, "active_item_name", "")) if state is not None else ""
+        if remembered_name:
+            remembered = scene.objects.get(remembered_name)
+            if remembered is not None and is_item_root_candidate(remembered):
+                return remembered
+
+    scene_roots = list_scene_item_roots(context)
+    if scene_roots:
+        return scene_roots[0]
+
+    return active_resolved
 
 
 def iter_subtree(root: bpy.types.Object) -> Iterator[bpy.types.Object]:
@@ -206,6 +247,14 @@ def get_socket_direct_occupants(socket_obj: bpy.types.Object) -> list[bpy.types.
 
 def format_socket_display_name(socket_obj: bpy.types.Object) -> str:
     return strip_blender_dup_suffix(socket_obj.name)
+
+
+def format_socket_short_label(socket_obj: bpy.types.Object) -> str:
+    """Human-friendly socket label (strips duplicate suffix and leading mod_ prefix)."""
+    clean = strip_blender_dup_suffix(socket_obj.name)
+    if clean.lower().startswith("mod_") and len(clean) > 4:
+        return clean[4:].replace("_", " ")
+    return clean
 
 
 def compute_world_matrix(obj: bpy.types.Object) -> Matrix:
