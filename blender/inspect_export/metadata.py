@@ -43,13 +43,15 @@ def get_extra_str(extras: Mapping[str, object] | None, key: str, default: str = 
     return value if isinstance(value, str) else default
 
 
-def get_extra_bool(extras: Mapping[str, object] | None, key: str, default: bool = False) -> bool:
-    if extras is None:
-        return default
-    value = extras.get(key)
-    if isinstance(value, (bool, int)):
-        return bool(value)
-    return default
+def select_only_object(context: bpy.types.Context, obj: bpy.types.Object) -> None:
+    """Safely deselects active ViewLayer selection and selects obj without crashing on unlinked/hidden objects."""
+    for selected in list(context.selected_objects):
+        selected.select_set(False)
+    if obj.hide_viewport:
+        obj.hide_viewport = False
+    if obj.name in context.view_layer.objects:
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
 
 
 def get_material_shader_name(mat: bpy.types.Material | None) -> str:

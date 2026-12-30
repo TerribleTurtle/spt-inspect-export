@@ -7,11 +7,6 @@ from mathutils import Matrix
 from . import importer, inspection, metadata
 
 
-def _reset_explode_state(root: bpy.types.Object | None) -> None:
-    """Resets any active non-destructive explode offsets on root before hierarchy mutations."""
-    inspection.reset_item_explode(root)
-
-
 def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None = None) -> int:
     """Populates scene.inspect_export.socket_items from live hierarchy under root."""
     state = context.scene.inspect_export
@@ -189,7 +184,7 @@ def detach_attachment(
                 f"'{parent_socket.name}' is a MESH-typed mod_* socket; enable Clone Mesh Socket to detach a copy without removing the socket.",
             )
         root = metadata.resolve_item_root(parent_socket)
-        _reset_explode_state(root)
+        inspection.reset_item_explode(root)
         context.view_layer.update()
         clone = _clone_mesh_socket_safely(context, parent_socket)
         if root is not None:
@@ -205,7 +200,7 @@ def detach_attachment(
         return (None, messages.get(reason, "Could not resolve a detachable attachment"))
 
     root = metadata.resolve_item_root(parent_socket)
-    _reset_explode_state(root)
+    inspection.reset_item_explode(root)
     context.view_layer.update()
 
     saved_world = metadata.compute_world_matrix(attachment)
@@ -260,6 +255,11 @@ def snap_attachment_to_socket(
     """Parents attachment onto target_socket with identity parent-inverse and basis matrices."""
     if not metadata.is_mod_socket(target_socket):
         return (False, f"'{target_socket.name}' is not a mod_* socket")
+    if target_socket.type == "MESH":
+        return (
+            False,
+            f"Cannot snap onto MESH-typed socket '{metadata.format_socket_display_name(target_socket)}' (socket is occupied by its own mesh)",
+        )
     if attachment == target_socket:
         return (False, "Cannot snap a socket onto itself")
     if metadata.is_mod_socket(attachment):
@@ -269,9 +269,9 @@ def snap_attachment_to_socket(
 
     src_root = metadata.resolve_item_root(attachment)
     dst_root = metadata.resolve_item_root(target_socket)
-    _reset_explode_state(src_root)
+    inspection.reset_item_explode(src_root)
     if dst_root is not None and dst_root != src_root:
-        _reset_explode_state(dst_root)
+        inspection.reset_item_explode(dst_root)
     context.view_layer.update()
 
     prev_socket = (
@@ -351,18 +351,19 @@ class INSPECTEXPORT_OT_select_socket(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
+        state = context.scene.inspect_export
+        active_root = metadata.resolve_active_item_root(context)
+        if active_root is not None and state.socket_root_name != active_root.name:
+            sync_socket_list(context, active_root)
+            self.report({"WARNING"}, f"Synced sockets for '{metadata.strip_blender_dup_suffix(active_root.name)}'; highlight a socket and retry")
+            return {"CANCELLED"}
+
         sock = get_active_listed_socket(context)
         if sock is None:
             self.report({"WARNING"}, "No socket selected in the Socket Browser")
             return {"CANCELLED"}
 
-        if sock.type == "EMPTY" and sock.hide_viewport:
-            sock.hide_viewport = False
-
-        for obj in bpy.data.objects:
-            obj.select_set(False)
-        sock.select_set(True)
-        context.view_layer.objects.active = sock
+        metadata.select_only_object(context, sock)
         return {"FINISHED"}
 
 
@@ -407,8 +408,19 @@ class INSPECTEXPORT_OT_detach_attachment(bpy.types.Operator):
     )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
+        state = context.scene.inspect_export
         target = context.active_object
-        if target is None or (metadata.is_item_root_candidate(target) and not metadata.is_mod_socket(target)):
+        active_root = metadata.resolve_active_item_root(context)
+
+        # Only fall back to the highlighted UIList socket when no mounted part is active (i.e. root or nothing active)
+        if target is None or (active_root is not None and target == active_root):
+            if active_root is not None and state.socket_root_name != active_root.name:
+                sync_socket_list(context, active_root)
+                self.report(
+                    {"WARNING"},
+                    f"Synced sockets for '{metadata.strip_blender_dup_suffix(active_root.name)}'; highlight a socket and click Detach again",
+                )
+                return {"CANCELLED"}
             listed = get_active_listed_socket(context)
             if listed is not None:
                 target = listed
@@ -422,10 +434,7 @@ class INSPECTEXPORT_OT_detach_attachment(bpy.types.Operator):
             self.report({"WARNING"}, message)
             return {"CANCELLED"}
 
-        for obj in bpy.data.objects:
-            obj.select_set(False)
-        detached.select_set(True)
-        context.view_layer.objects.active = detached
+        metadata.select_only_object(context, detached)
         self.report({"INFO"}, message)
         return {"FINISHED"}
 
@@ -438,6 +447,15 @@ class INSPECTEXPORT_OT_snap_attachment(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         state = context.scene.inspect_export
+        active_root = metadata.resolve_active_item_root(context)
+        if active_root is not None and state.socket_root_name != active_root.name:
+            sync_socket_list(context, active_root)
+            self.report(
+                {"WARNING"},
+                f"Synced sockets for '{metadata.strip_blender_dup_suffix(active_root.name)}'; highlight a target socket and click Snap again",
+            )
+            return {"CANCELLED"}
+
         target_socket = get_active_listed_socket(context)
         if target_socket is None:
             self.report({"WARNING"}, "Highlight a target mod_* socket in the Socket Browser first")

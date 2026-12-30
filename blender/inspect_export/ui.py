@@ -136,7 +136,9 @@ class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
 
         row2 = layout.row(align=True)
         row2.operator("inspect_export.select_socket", icon="RESTRICT_SELECT_OFF")
-        row2.operator("inspect_export.detach_attachment", icon="UNLINKED")
+        detach_op = row2.operator("inspect_export.detach_attachment", icon="UNLINKED")
+        detach_op.clone_mesh_socket = state.clone_mesh_socket
+        layout.prop(state, "clone_mesh_socket")
 
         box = layout.box()
         box.label(text="Kitbash Snap", icon="SNAP_ON")
@@ -177,7 +179,7 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
         )
         for cat_id, label in categories:
             objs = inspection.get_category_objects(active_root, cat_id)
-            hidden = inspection.is_category_hidden(active_root, cat_id)
+            hidden = bool(objs) and all(obj.hide_viewport for obj in objs)
             icon = "HIDE_ON" if hidden else "HIDE_OFF"
             op = vis_box.operator(
                 "inspect_export.toggle_visibility",
@@ -191,10 +193,41 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
         vis_box.operator("inspect_export.show_all_meshes", icon="RESTRICT_VIEW_OFF")
 
 
+class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
+    bl_idname = "VIEW3D_PT_inspect_export_lookdev"
+    bl_label = "Studio & Materials"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Inspect Export"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        state = context.scene.inspect_export
+        active_root = metadata.resolve_active_item_root(context)
+
+        studio_box = layout.box()
+        studio_box.label(text="Studio Rig", icon="LIGHT_AREA")
+        row = studio_box.row(align=True)
+        row.operator("inspect_export.setup_studio", icon="WORLD")
+        row.operator("inspect_export.frame_active_item", text="Frame Item", icon="CAMERA_DATA")
+
+        mat_box = layout.box()
+        mat_box.label(text="Reversible Material Tweaks", icon="MATERIAL")
+        if active_root is None:
+            mat_box.label(text="Select an InspectExport item", icon="INFO")
+            return
+
+        mat_box.prop(state, "weapon_roughness_mult", slider=True)
+        mat_box.prop(state, "glass_transmission", slider=True)
+        mat_box.prop(state, "glass_opacity", slider=True)
+        mat_box.operator("inspect_export.reset_materials", icon="LOOP_BACK")
+
+
 CLASSES = (
     INSPECTEXPORT_UL_export_files,
     INSPECTEXPORT_UL_sockets,
     VIEW3D_PT_inspect_export_import,
     VIEW3D_PT_inspect_export_sockets,
     VIEW3D_PT_inspect_export_inspect,
+    VIEW3D_PT_inspect_export_lookdev,
 )

@@ -1,6 +1,6 @@
 # Inspect Export
 
-Client-side SPT 5.0 BepInEx mod (and planned companion Blender addon) for exporting inspected 3D items to self-contained `.glb` files.
+Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for exporting and inspecting 3D items as self-contained `.glb` files.
 
 ## Features (Phase 1 — SPT 5.0 `.glb` Exporter)
 
@@ -13,12 +13,24 @@ Client-side SPT 5.0 BepInEx mod (and planned companion Blender addon) for export
 - **Textures & materials:** Captures GPU textures via format-aware `RenderTexture` blits, unpacks DXT5nm/BC5/BC7-swizzled normal maps, maps EFT specular/gloss/tint shaders into Blender Principled BSDF (`KHR_materials_specular`, Blinn-Phong-to-GGX roughness, clean glass/optic `KHR_materials_transmission` + `KHR_materials_ior`), and embeds lossless RGB24/RGBA8 PNGs directly inside each `.glb`.
 - **Phase 2 metadata contract:** Stores item, slot (`slotId`, `slotPath`, `occupied`), and EFT shader metadata in root/node/material `extras.inspectExport` (`schemaVersion: 1`) using Blender-safe homogeneous arrays.
 
+## Features (Phase 2 — Companion Blender 4.2+/5.3+ Extension)
+
+- **Quick Importer:** Scans your configured `Downloads\InspectExport` folder in the `3D View -> N-panel -> Inspect Export` sidebar, supports one-click **Import Latest** / **Import Selected**, auto-creates per-item Collections, and styles `EMPTY` `mod_*` sockets cleanly (`PLAIN_AXES`, `0.015m`, hidden by default) without hiding `MESH`-typed sockets.
+- **Socket Browser & Kitbash Snapping:** Lists all `mod_*` sockets on the active item with live hierarchy-derived occupancy and slot paths, provides one-click **Show/Hide Sockets**, safely detaches mounted attachments (walking through prefab wrappers, auto-resetting explode, and protecting combined `MESH` sockets), and snaps attachments onto target sockets with cycle guards, Collection sync, and optional occupant swapping.
+- **Exploded View & Part Visibility:** Per-item non-destructive **Explode** slider (`0.0..1.0`) persisting rest snapshots across `.blend` reloads (accurate under rotated `mod_*` parents) plus deterministic toggles for **Base Internals**, **Glass / Lenses**, **Reticles**, and **Empty Sockets**.
+- **Studio Lookdev & Material Helpers:** Idempotent `InspectExport_Studio` 3-point softbox lighting, neutral cyclorama backdrop, analytical AABB camera framing (**Frame Item**), and reversible **Weapon Roughness** / **Glass Transmission** / **Glass Opacity** sliders with clamped `Math` node splicing and exact **Reset Materials**.
+
 ## Install & Usage
 
+### SPT 5.0 Mod
 1. Download or build `InspectExport-<Version>-spt5.0.zip` and extract it into your SPT 5.0 root folder (so the DLLs land in `BepInEx\plugins\InspectExport\`).
 2. Launch SPT 5.0 and open any **Inspect**, **Edit Preset**, or **Weapon Modding** window.
 3. Click **EXPORT** / **EXPORT GLB** or press **F9** once the 3D preview finishes loading.
-4. Import the generated `.glb` from `Downloads\InspectExport\` directly into Blender (`File -> Import -> glTF 2.0`).
+
+### Companion Blender Extension (`4.2+` / `5.3+`)
+1. Download or build `dist/inspect_export-0.1.0.zip`.
+2. In Blender, open **Edit -> Preferences -> Get Extensions -> Install from Disk...** and select `inspect_export-0.1.0.zip`.
+3. Open the 3D Viewport sidebar (`N`), switch to the **Inspect Export** tab, and click **Import Latest**.
 
 ### Configuration (`F12` Configuration Manager)
 
@@ -49,11 +61,21 @@ dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:
 dotnet build src/InspectExport.Plugin/InspectExport.Plugin.csproj -c Release -t:PackRelease
 ```
 
-Optional headless Blender verification for exported `.glb` files:
+Blender extension validation, packaging, and headless verification (resolve `blender.exe` via `PATH` or `$env:BLENDER_PATH`):
 
 ```powershell
-blender.exe --background --factory-startup --python tests/verify_glb_blender.py -- "<path-to-file.glb>" --allow-tiled-uvs
-blender.exe --background --factory-startup --python tests/benchmark_glb_blender.py -- "<path-to-file.glb>"
+$blender = if ($env:BLENDER_PATH) { $env:BLENDER_PATH } else { "blender.exe" }
+
+# Validate and package Blender 4.2+/5.3+ Extension to dist/inspect_export-0.1.0.zip
+& $blender --command extension validate blender/inspect_export
+& $blender --command extension build --source-dir blender/inspect_export --output-dir dist
+
+# Run full headless Blender addon test suite (bootstraps real C# .glb fixtures)
+& $blender --background --factory-startup --python tests/test_blender_addon.py
+
+# Verify or benchmark an individual exported .glb
+& $blender --background --factory-startup --python tests/verify_glb_blender.py -- "<path-to-file.glb>" --allow-tiled-uvs
+& $blender --background --factory-startup --python tests/benchmark_glb_blender.py -- "<path-to-file.glb>"
 ```
 
 ## How this is built

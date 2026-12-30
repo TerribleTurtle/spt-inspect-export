@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
-from . import importer, inspection, metadata, sockets, ui
+from . import importer, inspection, lookdev, metadata, sockets, ui
 
 ADDON_ID = __package__ or "inspect_export"
 
@@ -41,6 +41,51 @@ def _set_active_explode_factor(_self: bpy.types.PropertyGroup, value: float) -> 
         inspection.set_item_explode_factor(bpy.context, root, value)
 
 
+def _get_weapon_roughness(_self: bpy.types.PropertyGroup) -> float:
+    root = metadata.resolve_active_item_root(bpy.context)
+    return lookdev.get_item_material_slider(
+        root,
+        lookdev.PROP_ITEM_ROUGHNESS_MULT,
+        lookdev.DEFAULT_ROUGHNESS_MULT,
+    )
+
+
+def _set_weapon_roughness(_self: bpy.types.PropertyGroup, value: float) -> None:
+    root = metadata.resolve_active_item_root(bpy.context)
+    if root is not None:
+        lookdev.apply_weapon_roughness(root, value)
+
+
+def _get_glass_transmission(_self: bpy.types.PropertyGroup) -> float:
+    root = metadata.resolve_active_item_root(bpy.context)
+    return lookdev.get_item_material_slider(
+        root,
+        lookdev.PROP_ITEM_GLASS_TRANS,
+        lookdev.DEFAULT_GLASS_TRANS,
+    )
+
+
+def _set_glass_transmission(_self: bpy.types.PropertyGroup, value: float) -> None:
+    root = metadata.resolve_active_item_root(bpy.context)
+    if root is not None:
+        lookdev.apply_glass_transmission(root, value)
+
+
+def _get_glass_opacity(_self: bpy.types.PropertyGroup) -> float:
+    root = metadata.resolve_active_item_root(bpy.context)
+    return lookdev.get_item_material_slider(
+        root,
+        lookdev.PROP_ITEM_GLASS_OPACITY,
+        lookdev.DEFAULT_GLASS_OPACITY,
+    )
+
+
+def _set_glass_opacity(_self: bpy.types.PropertyGroup, value: float) -> None:
+    root = metadata.resolve_active_item_root(bpy.context)
+    if root is not None:
+        lookdev.apply_glass_opacity(root, value)
+
+
 class InspectExportSceneState(bpy.types.PropertyGroup):
     export_files: CollectionProperty(type=InspectExportFileItem)
     export_file_index: IntProperty(name="Export Index", default=0, min=0)
@@ -57,6 +102,11 @@ class InspectExportSceneState(bpy.types.PropertyGroup):
         description="Swap or detach an existing attachment occupying the target socket",
         default=False,
     )
+    clone_mesh_socket: BoolProperty(
+        name="Clone Mesh Socket on Detach",
+        description="Duplicate combined MESH mod_* sockets as detached copies instead of rejecting detach",
+        default=False,
+    )
     explode_factor: FloatProperty(
         name="Explode",
         description="Non-destructively offset attachments and base internals outward from rest pose",
@@ -66,6 +116,35 @@ class InspectExportSceneState(bpy.types.PropertyGroup):
         subtype="FACTOR",
         get=_get_active_explode_factor,
         set=_set_active_explode_factor,
+    )
+    weapon_roughness_mult: FloatProperty(
+        name="Weapon Roughness",
+        description="Reversibly scale weapon material roughness (splices clamped Math node when texture-linked)",
+        min=0.25,
+        max=2.0,
+        default=lookdev.DEFAULT_ROUGHNESS_MULT,
+        get=_get_weapon_roughness,
+        set=_set_weapon_roughness,
+    )
+    glass_transmission: FloatProperty(
+        name="Glass Transmission",
+        description="Reversibly adjust glass/optic Transmission Weight",
+        min=0.0,
+        max=1.0,
+        default=lookdev.DEFAULT_GLASS_TRANS,
+        subtype="FACTOR",
+        get=_get_glass_transmission,
+        set=_set_glass_transmission,
+    )
+    glass_opacity: FloatProperty(
+        name="Glass Opacity",
+        description="Reversibly adjust glass/optic Alpha (splices clamped Math node when texture-linked)",
+        min=0.0,
+        max=1.0,
+        default=lookdev.DEFAULT_GLASS_OPACITY,
+        subtype="FACTOR",
+        get=_get_glass_opacity,
+        set=_set_glass_opacity,
     )
 
 
@@ -126,7 +205,7 @@ _CORE_CLASSES = (
 
 
 def _all_classes() -> tuple[type, ...]:
-    return _CORE_CLASSES + importer.CLASSES + sockets.CLASSES + inspection.CLASSES + ui.CLASSES
+    return _CORE_CLASSES + importer.CLASSES + sockets.CLASSES + inspection.CLASSES + lookdev.CLASSES + ui.CLASSES
 
 
 def register() -> None:

@@ -22,7 +22,7 @@ if str(BLENDER_PARENT) not in sys.path:
     sys.path.insert(0, str(BLENDER_PARENT))
 
 import inspect_export  # noqa: E402
-from inspect_export import importer, inspection, metadata, sockets  # noqa: E402
+from inspect_export import importer, inspection, lookdev, metadata, sockets  # noqa: E402
 
 
 def bootstrap_glb_fixtures(temp_dir: Path) -> tuple[Path, Path]:
@@ -256,6 +256,54 @@ def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> 
     assert cloned.parent == ak_scope
     assert sight_mesh.parent is None
 
+    # MESH-typed socket must reject snapping (both swap_existing=False and True)
+    mesh_snap_ok, mesh_snap_msg = sockets.snap_attachment_to_socket(bpy.context, sight_mesh, mag_sock, swap_existing=False)
+    assert not mesh_snap_ok and "MESH-typed" in mesh_snap_msg
+    mesh_snap_swap_ok, _ = sockets.snap_attachment_to_socket(bpy.context, sight_mesh, mag_sock, swap_existing=True)
+    assert not mesh_snap_swap_ok
+
+
+def test_wave_2_2_operator_guards_multiscene_and_stale_list(ak_glb: Path, g3_glb: Path) -> None:
+    reset_scene()
+    # Create an unlinked orphan object in bpy.data.objects (outside active ViewLayer) to verify zero RuntimeError
+    orphan = bpy.data.objects.new("orphan_outside_viewlayer", None)
+    assert orphan.name not in bpy.context.view_layer.objects
+
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    ak_root = importer.import_glb_file(bpy.context, str(ak_glb), use_item_collection=True, show_sockets=False)
+
+    # socket_items currently points to ak_root (stale for g3_root).
+    # Selecting g3_root and clicking Detach must sync & cancel cleanly rather than detaching from ak_root!
+    metadata.select_only_object(bpy.context, g3_root)
+    res_stale = bpy.ops.inspect_export.detach_attachment()
+    assert "CANCELLED" in res_stale
+    assert bpy.context.scene.inspect_export.socket_root_name == g3_root.name
+
+    # Selecting mounted sight_rear_g3_drum (which has slotId == "") and invoking the operator must detach sight_rear_g3_drum,
+    # NOT fall back to index 0 (mod_reciever)! Even when sight_rear_g3_drum is hidden in viewport!
+    sight_mesh = next(
+        o for o in metadata.iter_subtree(g3_root)
+        if metadata.strip_blender_dup_suffix(o.name) == "sight_rear_g3_drum"
+    )
+    reciever_mesh = next(
+        o for o in metadata.iter_subtree(g3_root)
+        if metadata.strip_blender_dup_suffix(o.name) == "reciever_g3_upper"
+    )
+    sight_mesh.hide_viewport = True
+    bpy.context.view_layer.objects.active = sight_mesh
+    res_detach = bpy.ops.inspect_export.detach_attachment()
+    assert "FINISHED" in res_detach
+    assert sight_mesh.parent is None, "Operator must detach the active mounted mesh, not fallback socket 0"
+    assert sight_mesh.hide_viewport is False, "Detached object must be safely unhidden when selected"
+    assert reciever_mesh.parent is not None, "Upper receiver must remain mounted in mod_reciever"
+
+    # Select socket operator must also succeed without crashing on orphan_outside_viewlayer
+    bpy.context.scene.inspect_export.socket_index = 0
+    metadata.select_only_object(bpy.context, g3_root)
+    res_sel = bpy.ops.inspect_export.select_socket()
+    assert "FINISHED" in res_sel
+    assert ak_root.parent is None
+
 
 def _create_box_mesh_object(name: str, size: float, loc: Vector, mat: bpy.types.Material | None = None) -> bpy.types.Object:
     mesh = bpy.data.meshes.new(f"{name}_mesh")
@@ -420,6 +468,123 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     assert reticle_obj.hide_viewport is False
 
 
+def test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb: Path) -> None:
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    bpy.context.view_layer.objects.active = g3_root
+
+    # Setup studio twice — must be strictly idempotent (zero duplicate lights/backdrops/cameras)
+    studio_col_1 = lookdev.setup_studio(bpy.context, g3_root)
+    obj_count_1 = len(bpy.data.objects)
+    studio_objs_1 = sorted(o.name for o in studio_col_1.objects)
+    assert len(studio_objs_1) == 5, f"Expected 3 lights + backdrop + camera, got {studio_objs_1}"
+
+    studio_col_2 = lookdev.setup_studio(bpy.context, g3_root)
+    assert studio_col_2 == studio_col_1
+    assert len(bpy.data.objects) == obj_count_1, "Second setup_studio call created duplicate objects"
+    assert sorted(o.name for o in studio_col_2.objects) == studio_objs_1
+
+    # Verify all 8 world AABB corners project cleanly inside camera frustum NDC [-1, 1] x [-1, 1]
+    cam = bpy.context.scene.camera
+    assert cam is not None and cam.type == "CAMERA"
+    bounds = metadata.compute_subtree_world_aabb(g3_root)
+    assert bounds is not None
+    min_v, max_v = bounds
+    cam_inv = metadata.compute_world_matrix(cam).inverted()
+    tan_x, tan_y = lookdev._compute_camera_tan_half_fov(bpy.context.scene, cam.data)
+
+    for cx in (min_v.x, max_v.x):
+        for cy in (min_v.y, max_v.y):
+            for cz in (min_v.z, max_v.z):
+                p_cam = cam_inv @ Vector((cx, cy, cz))
+                assert p_cam.z < -1e-4, f"AABB corner behind camera: {p_cam}"
+                ndc_x = p_cam.x / (-p_cam.z * tan_x)
+                ndc_y = p_cam.y / (-p_cam.z * tan_y)
+                assert abs(ndc_x) < 0.95 and abs(ndc_y) < 0.95, (
+                    f"AABB corner outside camera frame: ndc=({ndc_x:.3f}, {ndc_y:.3f})"
+                )
+
+
+def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    col = g3_root.users_collection[0]
+
+    # Add a synthetic DepthZwrite material with a LINKED Alpha socket (Image Texture.Alpha -> BSDF.Alpha)
+    dzw_mat = bpy.data.materials.new("test_dzw_linked_alpha")
+    dzw_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Transparent/DepthZwriteDithered", "renderQueue": 3000}
+    tree = lookdev._ensure_node_tree(dzw_mat)
+    assert tree is not None
+    dzw_bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+    tex_node = tree.nodes.new(type="ShaderNodeTexImage")
+    tree.links.new(tex_node.outputs["Alpha"], dzw_bsdf.inputs["Alpha"])
+    dzw_obj = _create_box_mesh_object("dzw_mag_panel", size=0.05, loc=Vector((0.0, 0.0, 0.0)), mat=dzw_mat)
+    col.objects.link(dzw_obj)
+    dzw_obj.parent = g3_root
+
+    weapon_mat = next(m for m in bpy.data.materials if metadata.strip_blender_dup_suffix(m.name) == "g3_mat")
+    glass_mat = next(m for m in bpy.data.materials if metadata.strip_blender_dup_suffix(m.name) == "g3_optic_glass_mat")
+
+    weapon_bsdf = next(n for n in weapon_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    glass_bsdf = next(n for n in glass_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+
+    # Capture original links & defaults before tweaking
+    assert weapon_bsdf.inputs["Roughness"].is_linked, "Expected linked Roughness on g3_mat (from MetallicRoughness PNG)"
+    orig_weapon_rough_from = (
+        weapon_bsdf.inputs["Roughness"].links[0].from_node.name,
+        weapon_bsdf.inputs["Roughness"].links[0].from_socket.identifier,
+    )
+    orig_glass_trans = float(glass_bsdf.inputs["Transmission Weight"].default_value)
+    orig_glass_alpha = float(glass_bsdf.inputs["Alpha"].default_value)
+    orig_dzw_alpha_from = (
+        dzw_bsdf.inputs["Alpha"].links[0].from_node.name,
+        dzw_bsdf.inputs["Alpha"].links[0].from_socket.identifier,
+    )
+
+    # Apply tweaks via active-item UI properties (twice to verify helper node reuse, not duplication)
+    bpy.context.view_layer.objects.active = g3_root
+    bpy.context.scene.inspect_export.weapon_roughness_mult = 1.4
+    bpy.context.scene.inspect_export.weapon_roughness_mult = 0.75
+    bpy.context.scene.inspect_export.glass_transmission = 0.5
+    bpy.context.scene.inspect_export.glass_opacity = 0.4
+
+    # Weapon Roughness must have spliced exactly 1 tagged clamped MULTIPLY Math node
+    weapon_helpers = [n for n in weapon_mat.node_tree.nodes if lookdev.PROP_HELPER_TAG in n]
+    assert len(weapon_helpers) == 1
+    assert weapon_bsdf.inputs["Roughness"].links[0].from_node == weapon_helpers[0]
+    assert weapon_helpers[0].type == "MATH" and weapon_helpers[0].operation == "MULTIPLY"
+    assert weapon_helpers[0].use_clamp is True
+    assert abs(float(weapon_helpers[0].inputs[1].default_value) - 0.75) < 1e-6
+
+    # Unlinked OpticGlass updated default_values; linked DepthZwrite Alpha spliced a tagged Math node
+    assert abs(float(glass_bsdf.inputs["Transmission Weight"].default_value) - 0.5) < 1e-6
+    assert abs(float(glass_bsdf.inputs["Alpha"].default_value) - 0.4) < 1e-6
+    dzw_helpers = [n for n in dzw_mat.node_tree.nodes if lookdev.PROP_HELPER_TAG in n]
+    assert len(dzw_helpers) == 1
+    assert dzw_bsdf.inputs["Alpha"].links[0].from_node == dzw_helpers[0]
+    assert abs(float(dzw_helpers[0].inputs[1].default_value) - 0.4) < 1e-6
+
+    # Reset Materials must delete all helper nodes and restore exact original links & defaults
+    restored = lookdev.reset_item_materials(g3_root)
+    assert restored == 3
+    for mat in (weapon_mat, glass_mat, dzw_mat):
+        assert lookdev.PROP_ORIG_MAT not in mat
+        assert not any(lookdev.PROP_HELPER_TAG in n for n in mat.node_tree.nodes)
+
+    assert weapon_bsdf.inputs["Roughness"].is_linked
+    assert (
+        weapon_bsdf.inputs["Roughness"].links[0].from_node.name,
+        weapon_bsdf.inputs["Roughness"].links[0].from_socket.identifier,
+    ) == orig_weapon_rough_from
+    assert abs(float(glass_bsdf.inputs["Transmission Weight"].default_value) - orig_glass_trans) < 1e-6
+    assert abs(float(glass_bsdf.inputs["Alpha"].default_value) - orig_glass_alpha) < 1e-6
+    assert dzw_bsdf.inputs["Alpha"].is_linked
+    assert (
+        dzw_bsdf.inputs["Alpha"].links[0].from_node.name,
+        dzw_bsdf.inputs["Alpha"].links[0].from_socket.identifier,
+    ) == orig_dzw_alpha_from
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -432,8 +597,11 @@ def main() -> int:
                 ("wave_2_1_metadata_and_folder_scan", lambda: test_wave_2_1_metadata_and_folder_scan(temp_dir, ak_glb, g3_glb)),
                 ("wave_2_1_import_collection_and_socket_styling", lambda: test_wave_2_1_import_collection_and_socket_styling(ak_glb, g3_glb)),
                 ("wave_2_2_socket_browser_detach_and_snap", lambda: test_wave_2_2_socket_browser_detach_and_snap(ak_glb, g3_glb)),
+                ("wave_2_2_operator_guards_multiscene_and_stale_list", lambda: test_wave_2_2_operator_guards_multiscene_and_stale_list(ak_glb, g3_glb)),
                 ("wave_2_3_exploded_view_and_blend_reload", lambda: test_wave_2_3_exploded_view_and_blend_reload(temp_dir, g3_glb)),
                 ("wave_2_3_visibility_toggles", lambda: test_wave_2_3_visibility_toggles(g3_glb)),
+                ("wave_2_4_studio_idempotency_and_analytical_framing", lambda: test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb)),
+                ("wave_2_4_reversible_material_helpers", lambda: test_wave_2_4_reversible_material_helpers(g3_glb)),
             ]
             for name, fn in tests:
                 fn()

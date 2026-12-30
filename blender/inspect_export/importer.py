@@ -118,10 +118,7 @@ def import_glb_file(
 
     style_socket_empties(root, show_sockets=show_sockets)
 
-    for obj in bpy.data.objects:
-        obj.select_set(False)
-    root.select_set(True)
-    context.view_layer.objects.active = root
+    metadata.select_only_object(context, root)
     context.view_layer.update()
 
     from . import sockets

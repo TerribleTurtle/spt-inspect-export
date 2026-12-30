@@ -130,11 +130,6 @@ def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.type
     raise ValueError(f"Unknown visibility category: {category!r}")
 
 
-def is_category_hidden(root: bpy.types.Object, category: str) -> bool:
-    objs = get_category_objects(root, category)
-    return bool(objs) and all(obj.hide_viewport for obj in objs)
-
-
 def set_category_visibility(
     root: bpy.types.Object,
     category: str,
