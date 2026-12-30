@@ -71,7 +71,83 @@ class VIEW3D_PT_inspect_export_import(bpy.types.Panel):
         row2.operator("inspect_export.import_file", text="Browse...", icon="FILEBROWSER")
 
 
+class INSPECTEXPORT_UL_sockets(bpy.types.UIList):
+    bl_idname = "INSPECTEXPORT_UL_sockets"
+
+    def draw_item(
+        self,
+        _context: bpy.types.Context,
+        layout: bpy.types.UILayout,
+        _data: object,
+        item: object,
+        _icon: int,
+        _active_data: object,
+        _active_propname: str,
+        _index: int = 0,
+    ) -> None:
+        occupied = bool(getattr(item, "occupied", False))
+        icon_name = "RADIOBUT_ON" if occupied else "RADIOBUT_OFF"
+        display_name = str(getattr(item, "display_name", ""))
+        slot_path = str(getattr(item, "slot_path", ""))
+        sock_type = str(getattr(item, "socket_type", "EMPTY"))
+        suffix = " [MESH]" if sock_type == "MESH" else ""
+
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            split = layout.split(factor=0.45)
+            split.label(text=f"{display_name}{suffix}", icon=icon_name)
+            split.label(text=slot_path)
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text="", icon=icon_name)
+
+
+class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
+    bl_idname = "VIEW3D_PT_inspect_export_sockets"
+    bl_label = "Sockets & Kitbash"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Inspect Export"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        state = context.scene.inspect_export
+        active_root = metadata.resolve_active_item_root(context)
+
+        if active_root is None:
+            layout.label(text="Select an InspectExport item", icon="INFO")
+            return
+
+        row = layout.row(align=True)
+        row.operator("inspect_export.refresh_sockets", icon="FILE_REFRESH")
+        row.operator("inspect_export.toggle_sockets", text="Show/Hide Sockets", icon="EMPTY_AXIS")
+
+        if state.socket_root_name != active_root.name:
+            layout.label(text="Click Refresh to sync sockets for active item", icon="ERROR")
+
+        layout.template_list(
+            "INSPECTEXPORT_UL_sockets",
+            "",
+            state,
+            "socket_items",
+            state,
+            "socket_index",
+            rows=5,
+        )
+
+        row2 = layout.row(align=True)
+        row2.operator("inspect_export.select_socket", icon="RESTRICT_SELECT_OFF")
+        row2.operator("inspect_export.detach_attachment", icon="UNLINKED")
+
+        box = layout.box()
+        box.label(text="Kitbash Snap", icon="SNAP_ON")
+        box.prop(state, "snap_source_object", text="Attachment")
+        box.prop(state, "swap_existing_occupant")
+        box.operator("inspect_export.snap_attachment", icon="SNAP_ON")
+
+
 CLASSES = (
     INSPECTEXPORT_UL_export_files,
+    INSPECTEXPORT_UL_sockets,
     VIEW3D_PT_inspect_export_import,
+    VIEW3D_PT_inspect_export_sockets,
 )

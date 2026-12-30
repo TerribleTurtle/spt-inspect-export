@@ -123,6 +123,10 @@ def import_glb_file(
     root.select_set(True)
     context.view_layer.objects.active = root
     context.view_layer.update()
+
+    from . import sockets
+
+    sockets.sync_socket_list(context, root)
     return root
 
 

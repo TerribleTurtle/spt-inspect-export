@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty, StringProperty
 
-from . import importer, ui
+from . import importer, sockets, ui
 
 ADDON_ID = __package__ or "inspect_export"
 
@@ -22,9 +22,30 @@ class InspectExportFileItem(bpy.types.PropertyGroup):
     filepath: StringProperty(name="Filepath", subtype="FILE_PATH", default="")
 
 
+class InspectExportSocketItem(bpy.types.PropertyGroup):
+    object_name: StringProperty(name="Object Name", default="")
+    display_name: StringProperty(name="Socket Name", default="")
+    slot_path: StringProperty(name="Slot Path", default="")
+    occupied: BoolProperty(name="Occupied", default=False)
+    socket_type: StringProperty(name="Type", default="EMPTY")
+
+
 class InspectExportSceneState(bpy.types.PropertyGroup):
     export_files: CollectionProperty(type=InspectExportFileItem)
     export_file_index: IntProperty(name="Export Index", default=0, min=0)
+    socket_items: CollectionProperty(type=InspectExportSocketItem)
+    socket_index: IntProperty(name="Socket Index", default=0, min=0)
+    socket_root_name: StringProperty(name="Socket Root", default="")
+    snap_source_object: PointerProperty(
+        name="Snap Source",
+        description="Attachment object to snap onto the highlighted mod_* socket",
+        type=bpy.types.Object,
+    )
+    swap_existing_occupant: BoolProperty(
+        name="Swap Existing",
+        description="Swap or detach an existing attachment occupying the target socket",
+        default=False,
+    )
 
 
 class InspectExportPreferences(bpy.types.AddonPreferences):
@@ -77,13 +98,14 @@ def get_preferences(context: bpy.types.Context | None = None) -> ResolvedPrefere
 
 _CORE_CLASSES = (
     InspectExportFileItem,
+    InspectExportSocketItem,
     InspectExportSceneState,
     InspectExportPreferences,
 )
 
 
 def _all_classes() -> tuple[type, ...]:
-    return _CORE_CLASSES + importer.CLASSES + ui.CLASSES
+    return _CORE_CLASSES + importer.CLASSES + sockets.CLASSES + ui.CLASSES
 
 
 def register() -> None:

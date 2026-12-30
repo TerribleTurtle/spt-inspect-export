@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import bpy
+from mathutils import Matrix, Vector
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLENDER_PARENT = REPO_ROOT / "blender"
@@ -21,7 +22,7 @@ if str(BLENDER_PARENT) not in sys.path:
     sys.path.insert(0, str(BLENDER_PARENT))
 
 import inspect_export  # noqa: E402
-from inspect_export import importer, metadata  # noqa: E402
+from inspect_export import importer, metadata, sockets  # noqa: E402
 
 
 def bootstrap_glb_fixtures(temp_dir: Path) -> tuple[Path, Path]:
@@ -160,6 +161,102 @@ def test_wave_2_1_import_collection_and_socket_styling(ak_glb: Path, g3_glb: Pat
     assert ak_scope.type == "EMPTY" and ak_scope.hide_viewport is True
 
 
+def assert_matrices_close(label: str, expected: Matrix, actual: Matrix, tol: float = 1e-5) -> None:
+    max_diff = max(abs(expected[r][c] - actual[r][c]) for r in range(4) for c in range(4))
+    if max_diff > tol:
+        raise AssertionError(f"{label}: matrix mismatch (max_diff={max_diff:.6e} > {tol})\n{expected}\nvs\n{actual}")
+
+
+def test_wave_2_2_socket_browser_detach_and_snap(ak_glb: Path, g3_glb: Path) -> None:
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    ak_root = importer.import_glb_file(bpy.context, str(ak_glb), use_item_collection=True, show_sockets=False)
+
+    # Sync socket list on G3 and verify live occupancy & paths
+    count = sockets.sync_socket_list(bpy.context, g3_root)
+    assert count >= 5
+    items_by_name = {item.display_name: item for item in bpy.context.scene.inspect_export.socket_items}
+    assert items_by_name["mod_sight_rear"].occupied is True
+    assert items_by_name["mod_aim_camera"].occupied is False
+    assert items_by_name["mod_aim_camera"].slot_path == "root/mod_reciever/mod_sight_rear/mod_aim_camera"
+    assert items_by_name["mod_magazine"].socket_type == "MESH"
+
+    # Toggle EMPTY sockets on/off without ever hiding MESH sockets
+    g3_sockets = {metadata.strip_blender_dup_suffix(s.name): s for s in metadata.iter_item_sockets(g3_root)}
+    visible, affected = sockets.toggle_empty_sockets(g3_root, action="SHOW")
+    assert visible is True and affected >= 3
+    assert g3_sockets["mod_aim_camera"].hide_viewport is False
+    assert g3_sockets["mod_magazine"].hide_viewport is False
+
+    visible, _ = sockets.toggle_empty_sockets(g3_root, action="HIDE")
+    assert visible is False
+    assert g3_sockets["mod_aim_camera"].hide_viewport is True
+    assert g3_sockets["mod_magazine"].hide_viewport is False
+
+    # Add an unannotated prefab wrapper + child sub-part under mod_sight_rear to test deep wrapper walk
+    sight_sock = g3_sockets["mod_sight_rear"]
+    sight_mesh = metadata.get_socket_direct_occupants(sight_sock)[0]
+    sub_child = bpy.data.objects.new("sight_sub_screw", None)
+    g3_root.users_collection[0].objects.link(sub_child)
+    sub_child.parent = sight_mesh
+    sub_child.location = Vector((0.01, 0.02, 0.03))
+    bpy.context.view_layer.update()
+
+    # Detach from nested child should climb to sight_mesh, preserve exact world matrix, and mark mod_sight_rear empty
+    saved_sight_world = sight_mesh.matrix_world.copy()
+    detached, msg = sockets.detach_attachment(bpy.context, sub_child)
+    assert detached == sight_mesh, f"Expected sight_mesh, got {detached} ({msg})"
+    assert sight_mesh.parent is None
+    assert_matrices_close("detached sight world", saved_sight_world, sight_mesh.matrix_world)
+    assert metadata.is_socket_occupied_live(sight_sock) is False
+
+    # Live socket browser must immediately reflect mod_sight_rear unoccupied (ignoring stale extras['occupied']=True)
+    items_by_name = {item.display_name: item for item in bpy.context.scene.inspect_export.socket_items}
+    assert items_by_name["mod_sight_rear"].occupied is False
+
+    # MESH-typed socket detach: reject by default, clone safely when clone_mesh_socket=True
+    mag_sock = g3_sockets["mod_magazine"]
+    mag_world = mag_sock.matrix_world.copy()
+    rejected, reject_msg = sockets.detach_attachment(bpy.context, mag_sock, clone_mesh_socket=False)
+    assert rejected is None and "MESH-typed" in reject_msg
+    assert mag_sock.parent is not None, "Original MESH socket must remain parented"
+
+    cloned, _ = sockets.detach_attachment(bpy.context, mag_sock, clone_mesh_socket=True)
+    assert cloned is not None and cloned != mag_sock
+    assert cloned.parent is None
+    assert not metadata.is_mod_socket(cloned)
+    assert_matrices_close("cloned mesh socket world", mag_world, cloned.matrix_world)
+    assert mag_sock.parent is not None, "Original MESH socket must still remain intact after clone"
+
+    # Snap detached sight onto AK-74N's empty mod_scope socket -> exact world match & Collection sync
+    ak_scope = next(s for s in metadata.iter_item_sockets(ak_root) if metadata.strip_blender_dup_suffix(s.name) == "mod_scope")
+    ok, snap_msg = sockets.snap_attachment_to_socket(bpy.context, sight_mesh, ak_scope, swap_existing=False)
+    assert ok, f"Expected snap success: {snap_msg}"
+    assert sight_mesh.parent == ak_scope
+    assert_matrices_close("snapped matrix_parent_inverse", Matrix.Identity(4), sight_mesh.matrix_parent_inverse)
+    assert_matrices_close("snapped matrix_basis", Matrix.Identity(4), sight_mesh.matrix_basis)
+    assert_matrices_close("snapped world == target socket", ak_scope.matrix_world, sight_mesh.matrix_world)
+    assert sight_mesh.users_collection[0] == ak_scope.users_collection[0]
+    assert metadata.is_socket_occupied_live(ak_scope) is True
+
+    # Live slotPath of sight's child socket (mod_aim_camera) now reflects its new parent under AK-74N
+    aim_cam = g3_sockets["mod_aim_camera"]
+    assert metadata.compute_live_slot_path(aim_cam, ak_root) == "root/mod_scope/mod_aim_camera"
+
+    # Parent-cycle guard: snapping sight_mesh onto its own child socket mod_aim_camera must fail
+    cycle_ok, cycle_msg = sockets.snap_attachment_to_socket(bpy.context, sight_mesh, aim_cam)
+    assert not cycle_ok and "cycle" in cycle_msg.lower()
+
+    # Occupied socket guard without swap vs with swap_existing=True
+    occ_ok, _ = sockets.snap_attachment_to_socket(bpy.context, cloned, ak_scope, swap_existing=False)
+    assert not occ_ok
+
+    swap_ok, swap_msg = sockets.snap_attachment_to_socket(bpy.context, cloned, ak_scope, swap_existing=True)
+    assert swap_ok, f"Expected swap success: {swap_msg}"
+    assert cloned.parent == ak_scope
+    assert sight_mesh.parent is None
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -171,6 +268,7 @@ def main() -> int:
                 ("wave_2_1_registration_and_preferences", lambda: test_wave_2_1_registration_and_preferences()),
                 ("wave_2_1_metadata_and_folder_scan", lambda: test_wave_2_1_metadata_and_folder_scan(temp_dir, ak_glb, g3_glb)),
                 ("wave_2_1_import_collection_and_socket_styling", lambda: test_wave_2_1_import_collection_and_socket_styling(ak_glb, g3_glb)),
+                ("wave_2_2_socket_browser_detach_and_snap", lambda: test_wave_2_2_socket_browser_detach_and_snap(ak_glb, g3_glb)),
             ]
             for name, fn in tests:
                 fn()
