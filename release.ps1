@@ -297,7 +297,7 @@ $notesBody = @"
 $changelogSection
 
 ### Good to Know
-- Exporting heavily modded weapons can pause the game for roughly 5 to 10 seconds while textures are captured and compressed. Wait for the confirmation notification instead of closing the game.
+- Exports capture the 3D preview on the main thread and finish texture encoding and `.glb` writing in the background; you can close the Inspect window right after starting and wait for the completion notification.
 - Exported texture resolution follows your in-game Texture Quality setting. Set Texture Quality to High for full-resolution exports.
 "@
 

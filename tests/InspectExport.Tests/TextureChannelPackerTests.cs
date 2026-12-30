@@ -364,6 +364,134 @@ public sealed class TextureChannelPackerTests
             $"Expected RGB24 adaptive PNG ({rgb24Png.Length} B) to be < 25% of raw RGB24 ({rawRgb24Bytes} B).");
     }
 
+    [Theory]
+    [InlineData(1, 1, PngCompressionMode.Fast, false)]
+    [InlineData(1, 1, PngCompressionMode.Fast, true)]
+    [InlineData(1, 1, PngCompressionMode.Compact, false)]
+    [InlineData(1, 1, PngCompressionMode.Compact, true)]
+    [InlineData(3, 5, PngCompressionMode.Fast, false)]
+    [InlineData(3, 5, PngCompressionMode.Fast, true)]
+    [InlineData(3, 5, PngCompressionMode.Compact, false)]
+    [InlineData(3, 5, PngCompressionMode.Compact, true)]
+    [InlineData(17, 13, PngCompressionMode.Fast, true)]
+    [InlineData(17, 13, PngCompressionMode.Compact, true)]
+    [InlineData(128, 128, PngCompressionMode.Fast, true)]
+    [InlineData(128, 128, PngCompressionMode.Compact, true)]
+    public void EncodePng_FastAndCompactModes_RoundTripLosslesslyWithAndWithoutFlip(
+        int width,
+        int height,
+        PngCompressionMode mode,
+        bool flipVertical)
+    {
+        var rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int o = (y * width + x) * 4;
+                rgba[o + 0] = (byte)((x * 37 + y * 13 + 7) & 0xFF);
+                rgba[o + 1] = (byte)((x * 11 + y * 29 + 53) & 0xFF);
+                rgba[o + 2] = (byte)(((x ^ y) * 19 + 101) & 0xFF);
+                rgba[o + 3] = (byte)((x * 7 + y * 41 + 17) & 0xFF);
+            }
+        }
+
+        byte[] expectedRgba = flipVertical
+            ? TextureChannelPacker.FlipRowsVertical(rgba, width, height)
+            : rgba;
+
+        var expectedRgb24AsRgba = new byte[expectedRgba.Length];
+        expectedRgba.CopyTo(expectedRgb24AsRgba, 0);
+        for (int i = 3; i < expectedRgb24AsRgba.Length; i += 4)
+        {
+            expectedRgb24AsRgba[i] = 255;
+        }
+
+        byte[] rgb24Png = TextureChannelPacker.EncodePngRgb24FromRgba(rgba, width, height, mode, flipVertical);
+        (int w24, int h24, byte ct24, byte[] decoded24) = DecodePngToRgba(rgb24Png);
+        Assert.Equal(width, w24);
+        Assert.Equal(height, h24);
+        Assert.Equal((byte)2, ct24);
+        Assert.Equal(expectedRgb24AsRgba, decoded24);
+
+        byte[] rgbaPng = TextureChannelPacker.EncodePngRgba8Optimized(rgba, width, height, mode, flipVertical);
+        (int w32, int h32, byte ct32, byte[] decoded32) = DecodePngToRgba(rgbaPng);
+        Assert.Equal(width, w32);
+        Assert.Equal(height, h32);
+        Assert.Equal((byte)6, ct32);
+        Assert.Equal(expectedRgba, decoded32);
+    }
+
+    [Fact]
+    public void EncodePng_InvalidCompressionMode_ThrowsArgumentOutOfRange()
+    {
+        byte[] px = [10, 20, 30, 255];
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            TextureChannelPacker.EncodePngRgb24FromRgba(px, 1, 1, (PngCompressionMode)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            TextureChannelPacker.EncodePngRgba8Optimized(px, 1, 1, (PngCompressionMode)99));
+    }
+
+    [Fact]
+    public void LutOptimizedPackers_MatchAnalyticalFormulasAcrossAll256Values()
+    {
+        var pixels = new byte[256 * 4];
+        for (int i = 0; i < 256; i++)
+        {
+            pixels[i * 4 + 0] = (byte)i;
+            pixels[i * 4 + 1] = (byte)(255 - i);
+            pixels[i * 4 + 2] = (byte)((i * 3) & 0xFF);
+            pixels[i * 4 + 3] = (byte)i;
+        }
+
+        var img = new RgbaImage(256, 1, pixels);
+
+        const float spec = 1.15f;
+        byte[] smap = TextureChannelPacker.PackFromEftSMap(img, specularness: spec, flipVertical: false);
+        for (int i = 0; i < 256; i++)
+        {
+            float expectedR = TextureChannelPacker.BlinnPhongToGgxRoughness((i / 255f) * spec * 128f);
+            byte expectedByte = (byte)MathF.Round(Math.Clamp(expectedR, 0f, 1f) * 255f, MidpointRounding.AwayFromZero);
+            Assert.Equal(expectedByte, smap[i * 4 + 1]);
+            Assert.Equal((byte)0, smap[i * 4 + 2]);
+        }
+
+        const float gloss = 1.25f;
+        byte[] dzw = TextureChannelPacker.PackFromEftDepthZwrite(img, glossness: gloss, minRoughness: 0.05f, flipVertical: false);
+        for (int i = 0; i < 256; i++)
+        {
+            float expectedR = Math.Clamp(1f - (i / 255f) * gloss, 0.05f, 1f);
+            byte expectedByte = (byte)MathF.Round(expectedR * 255f, MidpointRounding.AwayFromZero);
+            Assert.Equal(expectedByte, dzw[i * 4 + 1]);
+        }
+
+        const float glossScale = 0.85f;
+        byte[] mg = TextureChannelPacker.PackFromMetallicGlossMap(img, glossScale: glossScale, flipVertical: false);
+        for (int i = 0; i < 256; i++)
+        {
+            float expectedR = 1f - Math.Clamp((i / 255f) * glossScale, 0f, 1f);
+            byte expectedByte = (byte)MathF.Round(expectedR * 255f, MidpointRounding.AwayFromZero);
+            Assert.Equal(expectedByte, mg[i * 4 + 1]);
+            Assert.Equal((byte)i, mg[i * 4 + 2]);
+        }
+
+        // Identity tint with LUT sRGB round-trip must return exact input RGB across all 256 values
+        byte[] identityTinted = TextureChannelPacker.ApplyBaseTint(
+            img,
+            tintMask: null,
+            colorLinear: Vector3.One,
+            baseTintLinear: Vector3.One,
+            stripAlpha: false,
+            flipVertical: false);
+        for (int i = 0; i < 256; i++)
+        {
+            Assert.Equal(pixels[i * 4 + 0], identityTinted[i * 4 + 0]);
+            Assert.Equal(pixels[i * 4 + 1], identityTinted[i * 4 + 1]);
+            Assert.Equal(pixels[i * 4 + 2], identityTinted[i * 4 + 2]);
+            Assert.Equal(pixels[i * 4 + 3], identityTinted[i * 4 + 3]);
+        }
+    }
+
     private static (int Width, int Height, byte ColorType, byte[] Rgba) DecodePngToRgba(byte[] png)
     {
         byte[] signature = [137, 80, 78, 71, 13, 10, 26, 10];

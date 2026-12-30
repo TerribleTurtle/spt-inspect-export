@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using BepInEx.Configuration;
+using InspectExport.Core;
 
 namespace InspectExport.Plugin;
 
@@ -10,6 +11,7 @@ internal static class ExportConfig
     public static ConfigEntry<string> ExportDirectory { get; private set; } = null!;
     public static ConfigEntry<bool> IncludeEmptySockets { get; private set; } = null!;
     public static ConfigEntry<bool> OverwriteExisting { get; private set; } = null!;
+    public static ConfigEntry<PngCompressionMode> TextureCompression { get; private set; } = null!;
 
     public static void Init(ConfigFile config)
     {
@@ -30,6 +32,12 @@ internal static class ExportConfig
             "Overwrite Existing",
             false,
             "Overwrite <ItemName>.glb instead of appending a timestamp to each export.");
+
+        TextureCompression = config.Bind(
+            "Export",
+            "Texture Compression",
+            PngCompressionMode.Fast,
+            "Lossless PNG compression preset: Fast (quickest background exports) or Compact (smallest .glb files). Both modes are 100% lossless.");
     }
 
     internal static string ResolveDefaultExportDirectory()

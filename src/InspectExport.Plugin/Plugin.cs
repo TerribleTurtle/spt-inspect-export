@@ -21,7 +21,8 @@ public sealed class Plugin : BasePlugin
     {
         Logger = Log;
         ExportConfig.Init(Config);
-        Coordinator = new ExportCoordinator(Logger, new BundleIndex(Logger));
+        AddComponent<MainThreadDispatcher>();
+        Coordinator = new ExportCoordinator(Logger, new BundleIndex());
 
         if (!ClassInjector.IsTypeRegisteredInIl2Cpp<CaptionButtonRepositioner>())
         {

@@ -8,12 +8,11 @@ using SysVector4 = System.Numerics.Vector4;
 namespace InspectExport.Plugin.Extraction;
 
 /// <summary>
-/// Extracts EFT/Unity materials and non-readable GPU textures via format-aware RenderTexture blits,
-/// applying exact compiled EFT shader math (Blinn-Phong-to-GGX roughness, KHR_materials_specular,
-/// _BaseTintColor/_TintMask, glass/optic transmission, Unity UnpackNormalmapRGorAG normals)
-/// and lossless RGB24 / adaptive-filtered PNG compression with caching.
+/// Captures EFT/Unity material parameters and non-readable GPU textures on the Unity main thread
+/// via format-aware RenderTexture blits into pure-C# CapturedMaterialSnapshot records.
+/// All channel packing, normal unpacking, and PNG encoding runs off-thread in ExportSnapshotPipeline.
 /// </summary>
-internal sealed class TextureExtractor(ManualLogSource logger)
+internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
 {
     private static readonly string[] KnownFloatProps =
     [
@@ -27,14 +26,25 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
     private readonly ManualLogSource _logger = logger;
     private readonly Dictionary<(IntPtr Ptr, int Width, int Height), RgbaImage?> _blitCache = [];
-    private readonly Dictionary<string, byte[]> _pngCache = [];
+    private readonly Dictionary<(int Width, int Height, bool IsSrgb), Texture2D> _scratchTextures = [];
     private readonly Dictionary<IntPtr, int> _materialIndexByPtr = [];
-    private readonly List<ExportMaterialDescriptor> _materials = [];
+    private readonly List<CapturedMaterialSnapshot> _materialSnapshots = [];
 
-    public IReadOnlyList<ExportMaterialDescriptor> Materials => _materials;
+    public IReadOnlyList<CapturedMaterialSnapshot> MaterialSnapshots => _materialSnapshots;
     public int BlitCount { get; private set; }
     public int FailedTextureCount { get; private set; }
-    public int PngCacheHits { get; private set; }
+
+    public void Dispose()
+    {
+        foreach (Texture2D scratch in _scratchTextures.Values)
+        {
+            if (scratch != null)
+            {
+                UnityEngine.Object.Destroy(scratch);
+            }
+        }
+        _scratchTextures.Clear();
+    }
 
     public int GetOrAddMaterial(Material? material)
     {
@@ -48,15 +58,15 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             return existingIndex;
         }
 
-        int index = _materials.Count;
+        int index = _materialSnapshots.Count;
         _materialIndexByPtr[material.Pointer] = index;
-        _materials.Add(ExtractMaterial(material));
+        _materialSnapshots.Add(CaptureMaterialSnapshot(material));
         return index;
     }
 
-    private ExportMaterialDescriptor ExtractMaterial(Material mat)
+    private CapturedMaterialSnapshot CaptureMaterialSnapshot(Material mat)
     {
-        string matName = string.IsNullOrWhiteSpace(mat.name) ? $"material_{_materials.Count}" : mat.name;
+        string matName = string.IsNullOrWhiteSpace(mat.name) ? $"material_{_materialSnapshots.Count}" : mat.name;
         string shaderName = mat.shader != null ? mat.shader.name ?? string.Empty : string.Empty;
         int renderQueue = mat.renderQueue;
         string renderType = mat.GetTag("RenderType", false) ?? string.Empty;
@@ -128,10 +138,34 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             baseColorFactor = new SysVector4(bcLin.X, bcLin.Y, bcLin.Z, alphaMode == MaterialAlphaMode.Opaque ? 1f : bcLin.W);
         }
 
-        // Base color texture (+ optional _BaseTintColor/_TintMask, _SpecMap.g alpha cutoff, or _OpacityScale)
         Texture? mainTex = GetTextureSafe(mat, "_MainTex") ?? GetTextureSafe(mat, "_BaseMap");
-        RgbaImage? mainImg = mainTex != null ? ReadTexture(mainTex, mainTex.width, mainTex.height) : null;
-        RgbaImage? specMapImg = specMapTex != null ? ReadTexture(specMapTex, specMapTex.width, specMapTex.height) : null;
+        CapturedTextureRef? mainTexRef = mainTex != null ? ReadTextureRef(mainTex, mainTex.width, mainTex.height) : null;
+
+        Texture? metalGlossTex = GetTextureSafe(mat, "_MetallicGlossMap");
+        bool needsSpecMapForMr = !isGlassOrOptic && !isReticle && !isDepthZwrite && metalGlossTex == null && isEftSMap;
+        bool needsSpecMapForAlpha = mainTexRef is not null
+            && (alphaMode is MaterialAlphaMode.Mask or MaterialAlphaMode.Blend)
+            && isEftSMap;
+
+        CapturedTextureRef? specMapRef = null;
+        CapturedTextureRef? alignedSpecAlphaRef = null;
+        if (specMapTex != null && (needsSpecMapForMr || needsSpecMapForAlpha))
+        {
+            if (needsSpecMapForMr
+                || (needsSpecMapForAlpha && specMapTex.width == mainTexRef!.Image.Width && specMapTex.height == mainTexRef.Image.Height))
+            {
+                specMapRef = ReadTextureRef(specMapTex, specMapTex.width, specMapTex.height);
+            }
+
+            if (needsSpecMapForAlpha)
+            {
+                alignedSpecAlphaRef = (specMapRef is not null
+                    && specMapRef.Image.Width == mainTexRef!.Image.Width
+                    && specMapRef.Image.Height == mainTexRef.Image.Height)
+                    ? specMapRef
+                    : ReadTextureRef(specMapTex, mainTexRef!.Image.Width, mainTexRef.Image.Height);
+            }
+        }
 
         bool hasTint = TryGetFloat(mat, "_HasTint", out float hasTintVal) && hasTintVal > 0.5f;
         Texture? tintMaskTex = hasTint ? GetTextureSafe(mat, "_TintMask") : null;
@@ -146,249 +180,67 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             applyBaseTint = tintMaskTex != null || tintDiffersFromWhite;
         }
 
-        byte[]? baseColorPng = null;
-        if (mainImg is not null)
-        {
-            RgbaImage? alignedSpecAlpha = null;
-            if ((alphaMode == MaterialAlphaMode.Mask || alphaMode == MaterialAlphaMode.Blend) && isEftSMap && specMapImg is not null)
-            {
-                alignedSpecAlpha = (specMapImg.Width == mainImg.Width && specMapImg.Height == mainImg.Height)
-                    ? specMapImg
-                    : ReadTexture(specMapTex!, mainImg.Width, mainImg.Height);
-            }
+        CapturedTextureRef? tintMaskRef = applyBaseTint && mainTexRef is not null && tintMaskTex != null
+            ? ReadTextureRef(tintMaskTex, mainTexRef.Image.Width, mainTexRef.Image.Height)
+            : null;
 
-            float opacityScale = isDepthZwrite && TryGetFloat(mat, "_OpacityScale", out float opVal)
-                ? MathF.Max(opVal, 0f)
-                : 1f;
+        float opacityScale = isDepthZwrite && TryGetFloat(mat, "_OpacityScale", out float opVal)
+            ? MathF.Max(opVal, 0f)
+            : 1f;
 
-            RgbaImage? tintMaskImg = applyBaseTint && tintMaskTex != null
-                ? ReadTexture(tintMaskTex, mainImg.Width, mainImg.Height)
-                : null;
-            var colorVec3 = new SysVector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
-
-            string alphaTag = alphaMode == MaterialAlphaMode.Opaque
-                ? "rgb24"
-                : alignedSpecAlpha is not null
-                    ? $"smapA:{specMapTex!.Pointer}"
-                    : isDepthZwrite
-                        ? FormattableString.Invariant($"dzw:{opacityScale:F4}")
-                        : "rgba";
-            string tintTag = applyBaseTint
-                ? FormattableString.Invariant($":tint:{(tintMaskTex != null ? tintMaskTex.Pointer : IntPtr.Zero)}:{FormatVec3(colorVec3)}:{FormatVec3(baseTintLinear)}")
-                : string.Empty;
-            string key = $"bc:{mainTex!.Pointer}:{alphaTag}{tintTag}";
-
-            baseColorPng = GetOrEncodePng(key, () =>
-            {
-                RgbaImage rgbStage = mainImg;
-                if (applyBaseTint)
-                {
-                    byte[] tinted = TextureChannelPacker.ApplyBaseTint(
-                        mainImg,
-                        tintMaskImg,
-                        colorVec3,
-                        baseTintLinear,
-                        stripAlpha: false,
-                        flipVertical: false);
-                    rgbStage = new RgbaImage(mainImg.Width, mainImg.Height, tinted);
-                }
-
-                if (alphaMode == MaterialAlphaMode.Opaque)
-                {
-                    byte[] flipped = TextureChannelPacker.FlipRowsVertical(rgbStage.Pixels, rgbStage.Width, rgbStage.Height);
-                    return TextureChannelPacker.EncodePngRgb24FromRgba(flipped, rgbStage.Width, rgbStage.Height);
-                }
-
-                if (alignedSpecAlpha is not null)
-                {
-                    byte[] withAlpha = TextureChannelPacker.ReplaceAlphaFromChannel(
-                        rgbStage, alignedSpecAlpha, sourceChannel: 1, alphaScale: 1f, flipVertical: true);
-                    return TextureChannelPacker.EncodePngRgba8Optimized(withAlpha, rgbStage.Width, rgbStage.Height);
-                }
-
-                if (isDepthZwrite)
-                {
-                    byte[] scaled = TextureChannelPacker.ScaleAlpha(rgbStage, opacityScale, flipVertical: true);
-                    return TextureChannelPacker.EncodePngRgba8Optimized(scaled, rgbStage.Width, rgbStage.Height);
-                }
-
-                byte[] rgbaFlipped = TextureChannelPacker.FlipRowsVertical(rgbStage.Pixels, rgbStage.Width, rgbStage.Height);
-                return TextureChannelPacker.EncodePngRgba8Optimized(rgbaFlipped, rgbStage.Width, rgbStage.Height);
-            });
-
-            if (applyBaseTint)
-            {
-                // Color & tint are now baked into the texture; keep factor neutral on RGB
-                baseColorFactor = new SysVector4(1f, 1f, 1f, baseColorFactor.W);
-            }
-        }
-        else if (applyBaseTint)
-        {
-            baseColorFactor = new SysVector4(
-                Math.Clamp(baseColorFactor.X * baseTintLinear.X, 0f, 1f),
-                Math.Clamp(baseColorFactor.Y * baseTintLinear.Y, 0f, 1f),
-                Math.Clamp(baseColorFactor.Z * baseTintLinear.Z, 0f, 1f),
-                baseColorFactor.W);
-        }
-
-        // Normal map: Unity compiled UnpackNormalmapRGorAG handles DXT5nm, BC7-swizzled DXT5nm, BC5, and RGB uniformly
         Texture? bumpTex = GetTextureSafe(mat, "_BumpMap");
-        byte[]? normalPng = null;
+        CapturedTextureRef? bumpRef = bumpTex != null ? ReadTextureRef(bumpTex, bumpTex.width, bumpTex.height) : null;
         float normalScale = ResolveNormalScale(mat);
-        if (bumpTex != null)
-        {
-            RgbaImage? bumpImg = ReadTexture(bumpTex, bumpTex.width, bumpTex.height);
-            if (bumpImg is not null)
-            {
-                string key = $"norm_rgb24:{bumpTex.Pointer}";
-                normalPng = GetOrEncodePng(key, () =>
-                {
-                    byte[] unpacked = TextureChannelPacker.UnpackNormalMap(bumpImg, NormalMapEncoding.UnityAgOrRg, flipVertical: true);
-                    return TextureChannelPacker.EncodePngRgb24FromRgba(unpacked, bumpImg.Width, bumpImg.Height);
-                });
-            }
-        }
 
-        // Metallic / Roughness + KHR_materials_specular + KHR_materials_transmission + KHR_materials_ior
-        byte[]? metallicRoughnessPng = null;
-        float metallicFactor = 0f;
-        float roughnessFactor = 0.65f;
-        float? specularFactor = null;
         SysVector3? specularColorFactor = TryGetLinearColor(mat, "_SpecColor", out SysVector4 scLin)
             ? new SysVector3(scLin.X, scLin.Y, scLin.Z)
             : null;
-        float? transmissionFactor = null;
-        float? indexOfRefraction = null;
-
-        Texture? metalGlossTex = GetTextureSafe(mat, "_MetallicGlossMap");
-        if (isGlassOrOptic || isReticle)
+        SysVector3? reflectColorLinear = null;
+        if ((isGlassOrOptic || isReticle)
+            && specularColorFactor is SysVector3 sc
+            && (sc.X + sc.Y + sc.Z) < 0.15f
+            && TryGetLinearColor(mat, "_ReflectColor", out SysVector4 rcLin))
         {
-            // Clean optical glass / collimator lens / reticle plane in Blender Principled BSDF
-            metallicFactor = 0f;
-            roughnessFactor = 0.05f;
-            transmissionFactor = isReticle ? 0.95f : 0.92f;
-            indexOfRefraction = 1.52f;
-            specularFactor = 0.85f;
-
-            if (specularColorFactor is SysVector3 sc && (sc.X + sc.Y + sc.Z) < 0.15f)
-            {
-                specularColorFactor = TryGetLinearColor(mat, "_ReflectColor", out SysVector4 rcLin)
-                    ? new SysVector3(rcLin.X, rcLin.Y, rcLin.Z)
-                    : SysVector3.One;
-            }
-
-            if (mainImg is null)
-            {
-                float targetAlpha = isReticle ? 0.05f : (baseColorFactor.W > 0.9f ? 0.15f : baseColorFactor.W);
-                baseColorFactor = new SysVector4(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z, targetAlpha);
-            }
+            reflectColorLinear = new SysVector3(rcLin.X, rcLin.Y, rcLin.Z);
         }
-        else if (isDepthZwrite)
-        {
-            // Transparent/DepthZwriteDithered (windowed mags, clear plastic, glass containers):
-            // DXBC verified: perceptualRoughness = clamp(1 - _SpecTex.a * _Glossness, 0.05, 1)
-            metallicFactor = 0f;
-            transmissionFactor = 0.85f;
-            indexOfRefraction = 1.5f;
 
-            float glossness = TryGetFloat(mat, "_Glossness", out float gVal) ? gVal : 1f;
-            Texture? specTex = GetTextureSafe(mat, "_SpecTex");
-            if (specTex != null)
+        float glossness = TryGetFloat(mat, "_Glossness", out float gVal) ? gVal : 1f;
+        float specPower = isDepthZwrite
+            ? (TryGetFloat(mat, "_SpecPower", out float dzwSpVal) ? dzwSpVal : 0.5f)
+            : (TryGetFloat(mat, "_SpecPower", out float spVal) ? spVal : 1f);
+        float glossMapScale = TryGetFloat(mat, "_GlossMapScale", out float gsVal) ? gsVal : 1f;
+        float specularness = TryGetFloat(mat, "_Specularness", out float sVal) ? sVal : 1f;
+        float shininess = TryGetFloat(mat, "_Shininess", out float shVal) ? shVal : 0.07812f;
+        float specValsX = TryGetVectorX(mat, "_SpecVals", out float svx) ? svx : 1.1f;
+
+        float fallbackMetallic = TryGetFloat(mat, "_Metallic", out float mVal) ? Math.Clamp(mVal, 0f, 1f) : 0f;
+        float fallbackSmoothness = TryGetFloat(mat, "_Glossiness", out float glFallback) ? Math.Clamp(glFallback, 0f, 1f) : 0.35f;
+        float fallbackRoughness = 1f - fallbackSmoothness;
+
+        CapturedTextureRef? depthZwriteSpecRef = null;
+        CapturedTextureRef? metallicGlossRef = null;
+        if (!isGlassOrOptic && !isReticle)
+        {
+            if (isDepthZwrite)
             {
-                RgbaImage? specTexImg = ReadTexture(specTex, specTex.width, specTex.height);
-                if (specTexImg is not null)
+                Texture? specTex = GetTextureSafe(mat, "_SpecTex");
+                if (specTex != null)
                 {
-                    string key = FormattableString.Invariant($"mr_dzw:{specTex.Pointer}:{glossness:F4}");
-                    metallicRoughnessPng = GetOrEncodePng(key, () =>
-                    {
-                        byte[] packed = TextureChannelPacker.PackFromEftDepthZwrite(specTexImg, glossness, minRoughness: 0.05f, flipVertical: true);
-                        return TextureChannelPacker.EncodePngRgb24FromRgba(packed, specTexImg.Width, specTexImg.Height);
-                    });
-                    metallicFactor = 1f;
-                    roughnessFactor = 1f;
+                    depthZwriteSpecRef = ReadTextureRef(specTex, specTex.width, specTex.height);
                 }
             }
-            else
+            else if (metalGlossTex != null)
             {
-                roughnessFactor = 0.08f;
-            }
-
-            float specPower = TryGetFloat(mat, "_SpecPower", out float spVal) ? spVal : 0.5f;
-            specularFactor = Math.Clamp(specPower, 0.15f, 1f);
-        }
-        else if (metalGlossTex != null)
-        {
-            RgbaImage? mgImg = ReadTexture(metalGlossTex, metalGlossTex.width, metalGlossTex.height);
-            if (mgImg is not null)
-            {
-                float glossScale = TryGetFloat(mat, "_GlossMapScale", out float gsVal) ? gsVal : 1f;
-                string key = FormattableString.Invariant($"mr_mg:{metalGlossTex.Pointer}:{glossScale:F4}");
-                metallicRoughnessPng = GetOrEncodePng(key, () =>
-                {
-                    byte[] packed = TextureChannelPacker.PackFromMetallicGlossMap(mgImg, glossScale, flipVertical: true);
-                    return TextureChannelPacker.EncodePngRgb24FromRgba(packed, mgImg.Width, mgImg.Height);
-                });
-                metallicFactor = 1f;
-                roughnessFactor = 1f;
+                metallicGlossRef = ReadTextureRef(metalGlossTex, metalGlossTex.width, metalGlossTex.height);
             }
         }
-        else if (isEftSMap)
-        {
-            // p0/Reflective/Bumped Specular SMap (DXBC verified):
-            //   exponent n = _SpecMap.r * _Specularness * 128  ->  GGX roughness r = (2 / (n + 2))^(1/4)
-            //   specular intensity = 0.5 * _SpecVals.x * _MainTex.a * _Glossness
-            float specularness = TryGetFloat(mat, "_Specularness", out float sVal) ? sVal : 1f;
-            if (specMapImg is not null)
-            {
-                string key = FormattableString.Invariant($"mr_smap:{specMapTex!.Pointer}:{specularness:F4}");
-                metallicRoughnessPng = GetOrEncodePng(key, () =>
-                {
-                    byte[] packed = TextureChannelPacker.PackFromEftSMap(specMapImg, specularness, flipVertical: true);
-                    return TextureChannelPacker.EncodePngRgb24FromRgba(packed, specMapImg.Width, specMapImg.Height);
-                });
-                metallicFactor = 1f;
-                roughnessFactor = 1f;
-            }
-            else
-            {
-                metallicFactor = 0f;
-                roughnessFactor = TextureChannelPacker.BlinnPhongToGgxRoughness(specularness * 128f);
-            }
 
-            float glossness = TryGetFloat(mat, "_Glossness", out float glVal) ? glVal : 1f;
-            float specValsX = TryGetVectorX(mat, "_SpecVals", out float svx) ? svx : 1.1f;
-            float meanSpecMask = mainImg is not null ? TextureChannelPacker.ComputeMeanAlpha(mainImg) : 1f;
-            specularFactor = TextureChannelPacker.ComputeEftSpecularFactor(meanSpecMask, glossness, specValsX);
-        }
-        else if (isEftLegacySpec)
-        {
-            // p0/Reflective/Bumped Specular (DXBC verified):
-            //   exponent n = _Shininess * _SpecPower * 128  ->  GGX roughness r = (2 / (n + 2))^(1/4)
-            //   specular intensity = 0.5 * _SpecVals.x * _MainTex.a * _SpecPower
-            float shininess = TryGetFloat(mat, "_Shininess", out float shVal) ? shVal : 0.07812f;
-            float specPower = TryGetFloat(mat, "_SpecPower", out float spVal) ? spVal : 1f;
-            metallicFactor = 0f;
-            roughnessFactor = TextureChannelPacker.BlinnPhongToGgxRoughness(shininess * specPower * 128f);
-
-            float specValsX = TryGetVectorX(mat, "_SpecVals", out float svx) ? svx : 1.1f;
-            float meanSpecMask = mainImg is not null ? TextureChannelPacker.ComputeMeanAlpha(mainImg) : 1f;
-            specularFactor = TextureChannelPacker.ComputeEftSpecularFactor(meanSpecMask, specPower, specValsX);
-        }
-        else
-        {
-            // Generic Unity Standard / custom fallback
-            metallicFactor = TryGetFloat(mat, "_Metallic", out float mVal) ? Math.Clamp(mVal, 0f, 1f) : 0f;
-            float smoothness = TryGetFloat(mat, "_Glossiness", out float gVal) ? Math.Clamp(gVal, 0f, 1f) : 0.35f;
-            roughnessFactor = 1f - smoothness;
-        }
-
-        // Emissive (including reticle _MarkTex for optic/collimator sights)
         Texture? emissionMapTex = GetTextureSafe(mat, "_EmissionMap");
         Texture? reticleMarkTex = emissionMapTex == null && isReticle ? GetTextureSafe(mat, "_MarkTex") : null;
         Texture? emissiveTex = emissionMapTex != null ? emissionMapTex : reticleMarkTex;
+
         SysVector3? emissiveFactor = null;
-        bool hasEmissionColor = mat.HasProperty("_EmissionColor");
-        if (hasEmissionColor)
+        if (mat.HasProperty("_EmissionColor"))
         {
             emissiveFactor = TryGetLinearColor(mat, "_EmissionColor", out SysVector4 ecLin)
                 && (ecLin.X > 1e-4f || ecLin.Y > 1e-4f || ecLin.Z > 1e-4f)
@@ -396,68 +248,55 @@ internal sealed class TextureExtractor(ManualLogSource logger)
                 : SysVector3.Zero;
         }
 
-        // Reticle _MarkTex shaders may omit _EmissionColor or leave it black while tinting via baseColorFactor.
-        bool usedReticleColorFallback = false;
-        if (reticleMarkTex != null && (emissiveFactor is null || emissiveFactor == SysVector3.Zero))
-        {
-            emissiveFactor = new SysVector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
-            usedReticleColorFallback = true;
-        }
-
-        byte[]? emissivePng = null;
-        bool emissionActive = emissiveFactor is SysVector3 ef ? ef != SysVector3.Zero : emissiveTex != null;
-        if (emissionActive && emissiveTex != null)
-        {
-            RgbaImage? emImg = ReadTexture(emissiveTex, emissiveTex.width, emissiveTex.height);
-            if (emImg is not null)
-            {
-                string key = $"em_rgb24:{emissiveTex.Pointer}";
-                emissivePng = GetOrEncodePng(key, () =>
-                {
-                    byte[] flipped = TextureChannelPacker.FlipRowsVertical(emImg.Pixels, emImg.Width, emImg.Height);
-                    return TextureChannelPacker.EncodePngRgb24FromRgba(flipped, emImg.Width, emImg.Height);
-                });
-            }
-        }
-
-        if (usedReticleColorFallback && emissivePng is null)
-        {
-            emissiveFactor = null;
-        }
+        bool hasReticleMark = reticleMarkTex != null;
+        bool mayEmit = hasReticleMark || (emissiveFactor is SysVector3 ef ? ef != SysVector3.Zero : emissiveTex != null);
+        CapturedTextureRef? emissiveRef = mayEmit && emissiveTex != null
+            ? ReadTextureRef(emissiveTex, emissiveTex.width, emissiveTex.height)
+            : null;
 
         var extras = new InspectExportMaterialExtras(shaderName, renderQueue, texNames, floatNames, floatValues);
-        return new ExportMaterialDescriptor(
+        return new CapturedMaterialSnapshot(
             Name: matName,
             AlphaMode: alphaMode,
             AlphaCutoff: alphaCutoff,
             DoubleSided: doubleSided,
             BaseColorFactor: baseColorFactor,
-            MetallicFactor: metallicFactor,
-            RoughnessFactor: roughnessFactor,
-            BaseColorPng: baseColorPng,
-            MetallicRoughnessPng: metallicRoughnessPng,
-            NormalPng: normalPng,
-            NormalScale: float.IsFinite(normalScale) && normalScale > 0f ? normalScale : 1f,
-            EmissivePng: emissivePng,
-            EmissiveFactor: emissiveFactor,
-            Extras: extras,
-            SpecularFactor: specularFactor,
+            IsGlassOrOptic: isGlassOrOptic,
+            IsReticle: isReticle,
+            IsDepthZwrite: isDepthZwrite,
+            IsEftSMap: isEftSMap,
+            IsEftLegacySpec: isEftLegacySpec,
+            ApplyBaseTint: applyBaseTint,
+            BaseTintLinear: baseTintLinear,
+            OpacityScale: opacityScale,
+            NormalScale: normalScale,
+            Specularness: specularness,
+            Glossness: glossness,
+            GlossMapScale: glossMapScale,
+            SpecPower: specPower,
+            Shininess: shininess,
+            SpecValsX: specValsX,
+            FallbackMetallic: fallbackMetallic,
+            FallbackRoughness: fallbackRoughness,
             SpecularColorFactor: specularColorFactor,
-            TransmissionFactor: transmissionFactor,
-            IndexOfRefraction: indexOfRefraction);
+            ReflectColorLinear: reflectColorLinear,
+            EmissiveFactor: emissiveFactor,
+            HasReticleMarkTexture: hasReticleMark,
+            Extras: extras,
+            MainTexture: mainTexRef,
+            SpecMapTexture: specMapRef,
+            AlignedSpecAlphaTexture: alignedSpecAlphaRef,
+            TintMaskTexture: tintMaskRef,
+            BumpTexture: bumpRef,
+            DepthZwriteSpecTexture: depthZwriteSpecRef,
+            MetallicGlossTexture: metallicGlossRef,
+            EmissiveTexture: emissiveRef);
     }
 
-    private byte[] GetOrEncodePng(string cacheKey, Func<byte[]> encodeFactory)
+    private CapturedTextureRef? ReadTextureRef(Texture tex, int targetWidth, int targetHeight)
     {
-        if (_pngCache.TryGetValue(cacheKey, out byte[]? cached))
-        {
-            PngCacheHits++;
-            return cached;
-        }
-
-        byte[] encoded = encodeFactory();
-        _pngCache[cacheKey] = encoded;
-        return encoded;
+        RgbaImage? img = ReadTexture(tex, targetWidth, targetHeight);
+        return img is not null ? new CapturedTextureRef(tex.Pointer.ToInt64(), img) : null;
     }
 
     private RgbaImage? ReadTexture(Texture tex, int targetWidth, int targetHeight)
@@ -474,7 +313,6 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         }
 
         RenderTexture? rt = null;
-        Texture2D? readTex = null;
         RenderTexture? prevActive = RenderTexture.active;
         try
         {
@@ -485,7 +323,7 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             Graphics.Blit(tex, rt);
             RenderTexture.active = rt;
 
-            readTex = new Texture2D(targetWidth, targetHeight, TextureFormat.RGBA32, false, !isSrgb);
+            Texture2D readTex = GetOrCreateScratchTexture(targetWidth, targetHeight, isSrgb);
             readTex.ReadPixels(new Rect(0, 0, targetWidth, targetHeight), 0, 0);
 
             byte[] bytes = readTex.GetRawTextureData();
@@ -523,11 +361,20 @@ internal sealed class TextureExtractor(ManualLogSource logger)
             {
                 RenderTexture.ReleaseTemporary(rt);
             }
-            if (readTex != null)
-            {
-                UnityEngine.Object.Destroy(readTex);
-            }
         }
+    }
+
+    private Texture2D GetOrCreateScratchTexture(int width, int height, bool isSrgb)
+    {
+        var key = (width, height, isSrgb);
+        if (_scratchTextures.TryGetValue(key, out Texture2D? existing) && existing != null)
+        {
+            return existing;
+        }
+
+        var created = new Texture2D(width, height, TextureFormat.RGBA32, false, !isSrgb);
+        _scratchTextures[key] = created;
+        return created;
     }
 
     private static Texture? GetTextureSafe(Material mat, string propName)
@@ -685,7 +532,4 @@ internal sealed class TextureExtractor(ManualLogSource logger)
 
         return MaterialAlphaMode.Opaque;
     }
-
-    private static string FormatVec3(SysVector3 v)
-        => FormattableString.Invariant($"{v.X:F3},{v.Y:F3},{v.Z:F3}");
 }

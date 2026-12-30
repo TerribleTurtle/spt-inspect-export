@@ -17,16 +17,30 @@ public enum NormalMapEncoding
     UnityAgOrRg,
 }
 
+public enum PngCompressionMode
+{
+    /// <summary>
+    /// Fast lossless PNG using Sub scanline filtering and Fastest zlib compression.
+    /// </summary>
+    Fast,
+
+    /// <summary>
+    /// Compact lossless PNG using adaptive None/Sub/Up/Paeth scanline filtering and Optimal zlib compression.
+    /// </summary>
+    Compact,
+}
+
 public sealed record RgbaImage(int Width, int Height, byte[] Pixels);
 
 /// <summary>
 /// Handles Unity-to-glTF texture channel unpacking, vertical row flips, EFT specular-to-PBR
-/// packing, and dependency-free RGBA8 PNG encoding.
+/// packing, and dependency-free RGB24/RGBA8 PNG encoding.
 /// </summary>
 public static class TextureChannelPacker
 {
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private static readonly uint[] Crc32Table = BuildCrc32Table();
+    private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();
 
     public static byte[] FlipRowsVertical(ReadOnlySpan<byte> rgba, int width, int height)
     {
@@ -61,39 +75,88 @@ public static class TextureChannelPacker
         for (int y = 0; y < height; y++)
         {
             int dstY = flipVertical ? height - 1 - y : y;
-            for (int x = 0; x < width; x++)
-            {
-                int srcIdx = (y * width + x) * 4;
-                int dstIdx = (dstY * width + x) * 4;
-
-                if (encoding == NormalMapEncoding.Rgb)
-                {
-                    output[dstIdx + 0] = src[srcIdx + 0];
-                    output[dstIdx + 1] = src[srcIdx + 1];
-                    output[dstIdx + 2] = src[srcIdx + 2];
-                    output[dstIdx + 3] = 255;
-                    continue;
-                }
-
-                byte xByte = encoding == NormalMapEncoding.Dxt5nm
-                    ? src[srcIdx + 3]
-                    : encoding == NormalMapEncoding.UnityAgOrRg
-                        ? (byte)((src[srcIdx + 0] * src[srcIdx + 3] + 127) / 255)
-                        : src[srcIdx + 0];
-                byte yByte = src[srcIdx + 1];
-
-                float nx = (xByte / 255f) * 2f - 1f;
-                float ny = (yByte / 255f) * 2f - 1f;
-                float nz = MathF.Sqrt(MathF.Max(0f, 1f - nx * nx - ny * ny));
-
-                output[dstIdx + 0] = xByte;
-                output[dstIdx + 1] = yByte;
-                output[dstIdx + 2] = EncodeUnitSignedToByte(nz);
-                output[dstIdx + 3] = 255;
-            }
+            UnpackNormalRow(
+                src.AsSpan(y * width * 4, width * 4),
+                output.AsSpan(dstY * width * 4, width * 4),
+                width,
+                bytesPerPixel: 4,
+                encoding);
         }
 
         return output;
+    }
+
+    internal static byte[] EncodeNormalMapPng(
+        RgbaImage source,
+        NormalMapEncoding encoding,
+        PngCompressionMode compressionMode,
+        bool flipVertical = true)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ValidateRgba(source.Pixels, source.Width, source.Height);
+        if (encoding is not (NormalMapEncoding.Dxt5nm or NormalMapEncoding.Bc5 or NormalMapEncoding.Rgb or NormalMapEncoding.UnityAgOrRg))
+        {
+            throw new ArgumentOutOfRangeException(nameof(encoding), encoding, "Unsupported normal map encoding.");
+        }
+
+        int width = source.Width;
+        int height = source.Height;
+        byte[] src = source.Pixels;
+        int srcRowBytes = width * 4;
+
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bytesPerPixel: 3,
+            colorType: 2,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                UnpackNormalRow(src.AsSpan(srcY * srcRowBytes, srcRowBytes), dstRow, width, bytesPerPixel: 3, encoding);
+            });
+    }
+
+    private static void UnpackNormalRow(
+        ReadOnlySpan<byte> srcRow,
+        Span<byte> dstRow,
+        int width,
+        int bytesPerPixel,
+        NormalMapEncoding encoding)
+    {
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += bytesPerPixel)
+        {
+            if (encoding == NormalMapEncoding.Rgb)
+            {
+                dstRow[di + 0] = srcRow[si + 0];
+                dstRow[di + 1] = srcRow[si + 1];
+                dstRow[di + 2] = srcRow[si + 2];
+                if (bytesPerPixel == 4)
+                {
+                    dstRow[di + 3] = 255;
+                }
+                continue;
+            }
+
+            byte xByte = encoding == NormalMapEncoding.Dxt5nm
+                ? srcRow[si + 3]
+                : encoding == NormalMapEncoding.UnityAgOrRg
+                    ? (byte)((srcRow[si + 0] * srcRow[si + 3] + 127) / 255)
+                    : srcRow[si + 0];
+            byte yByte = srcRow[si + 1];
+
+            float nx = (xByte / 255f) * 2f - 1f;
+            float ny = (yByte / 255f) * 2f - 1f;
+            float nz = MathF.Sqrt(MathF.Max(0f, 1f - nx * nx - ny * ny));
+
+            dstRow[di + 0] = xByte;
+            dstRow[di + 1] = yByte;
+            dstRow[di + 2] = EncodeUnitSignedToByte(nz);
+            if (bytesPerPixel == 4)
+            {
+                dstRow[di + 3] = 255;
+            }
+        }
     }
 
     /// <summary>
@@ -124,28 +187,91 @@ public static class TextureChannelPacker
         }
 
         float safeSpec = float.IsFinite(specularness) ? MathF.Max(specularness, 0f) : 0.07812f;
+        Span<byte> roughnessLut = stackalloc byte[256];
+        FillEftSMapRoughnessLut(safeSpec, roughnessLut);
+
         var output = new byte[width * height * 4];
+        byte[]? src = specMap?.Pixels;
 
         for (int y = 0; y < height; y++)
         {
             int dstY = flipVertical ? height - 1 - y : y;
-            for (int x = 0; x < width; x++)
-            {
-                int srcIdx = (y * width + x) * 4;
-                int dstIdx = (dstY * width + x) * 4;
-
-                float glossSample = specMap is not null ? specMap.Pixels[srcIdx + 0] / 255f : 1f;
-                float exponent = glossSample * safeSpec * 128f;
-                float roughness = BlinnPhongToGgxRoughness(exponent);
-
-                output[dstIdx + 0] = 255;
-                output[dstIdx + 1] = EncodeUnitUnsignedToByte(roughness);
-                output[dstIdx + 2] = 0;
-                output[dstIdx + 3] = 255;
-            }
+            PackEftSMapRow(
+                src is not null ? src.AsSpan(y * width * 4, width * 4) : ReadOnlySpan<byte>.Empty,
+                output.AsSpan(dstY * width * 4, width * 4),
+                width,
+                bytesPerPixel: 4,
+                roughnessLut);
         }
 
         return output;
+    }
+
+    internal static byte[] EncodeEftSMapPng(
+        RgbaImage? specMap,
+        float specularness,
+        PngCompressionMode compressionMode,
+        bool flipVertical = true)
+    {
+        int width = specMap?.Width ?? 1;
+        int height = specMap?.Height ?? 1;
+        if (specMap is not null)
+        {
+            ValidateRgba(specMap.Pixels, width, height);
+        }
+
+        float safeSpec = float.IsFinite(specularness) ? MathF.Max(specularness, 0f) : 0.07812f;
+        var roughnessLut = new byte[256];
+        FillEftSMapRoughnessLut(safeSpec, roughnessLut);
+        byte[]? src = specMap?.Pixels;
+        int srcRowBytes = width * 4;
+
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bytesPerPixel: 3,
+            colorType: 2,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                PackEftSMapRow(
+                    src is not null ? src.AsSpan(srcY * srcRowBytes, srcRowBytes) : ReadOnlySpan<byte>.Empty,
+                    dstRow,
+                    width,
+                    bytesPerPixel: 3,
+                    roughnessLut);
+            });
+    }
+
+    private static void FillEftSMapRoughnessLut(float safeSpec, Span<byte> roughnessLut)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            float exponent = (i / 255f) * safeSpec * 128f;
+            roughnessLut[i] = EncodeUnitUnsignedToByte(BlinnPhongToGgxRoughness(exponent));
+        }
+    }
+
+    private static void PackEftSMapRow(
+        ReadOnlySpan<byte> srcRow,
+        Span<byte> dstRow,
+        int width,
+        int bytesPerPixel,
+        ReadOnlySpan<byte> roughnessLut)
+    {
+        bool hasSrc = !srcRow.IsEmpty;
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += bytesPerPixel)
+        {
+            byte glossByte = hasSrc ? srcRow[si + 0] : (byte)255;
+            dstRow[di + 0] = 255;
+            dstRow[di + 1] = roughnessLut[glossByte];
+            dstRow[di + 2] = 0;
+            if (bytesPerPixel == 4)
+            {
+                dstRow[di + 3] = 255;
+            }
+        }
     }
 
     /// <summary>
@@ -166,27 +292,84 @@ public static class TextureChannelPacker
         byte[] src = specTex.Pixels;
         float safeGloss = float.IsFinite(glossness) ? MathF.Max(glossness, 0f) : 1f;
         float safeMin = Math.Clamp(minRoughness, 0f, 1f);
+        Span<byte> roughnessLut = stackalloc byte[256];
+        FillDepthZwriteRoughnessLut(safeGloss, safeMin, roughnessLut);
+
         var output = new byte[src.Length];
 
         for (int y = 0; y < height; y++)
         {
             int dstY = flipVertical ? height - 1 - y : y;
-            for (int x = 0; x < width; x++)
-            {
-                int srcIdx = (y * width + x) * 4;
-                int dstIdx = (dstY * width + x) * 4;
-
-                float smoothness = (src[srcIdx + 3] / 255f) * safeGloss;
-                float roughness = Math.Clamp(1f - smoothness, safeMin, 1f);
-
-                output[dstIdx + 0] = 255;
-                output[dstIdx + 1] = EncodeUnitUnsignedToByte(roughness);
-                output[dstIdx + 2] = 0;
-                output[dstIdx + 3] = 255;
-            }
+            PackDepthZwriteRow(
+                src.AsSpan(y * width * 4, width * 4),
+                output.AsSpan(dstY * width * 4, width * 4),
+                width,
+                bytesPerPixel: 4,
+                roughnessLut);
         }
 
         return output;
+    }
+
+    internal static byte[] EncodeEftDepthZwritePng(
+        RgbaImage specTex,
+        float glossness,
+        PngCompressionMode compressionMode,
+        float minRoughness = 0.05f,
+        bool flipVertical = true)
+    {
+        ArgumentNullException.ThrowIfNull(specTex);
+        ValidateRgba(specTex.Pixels, specTex.Width, specTex.Height);
+
+        int width = specTex.Width;
+        int height = specTex.Height;
+        byte[] src = specTex.Pixels;
+        int srcRowBytes = width * 4;
+        float safeGloss = float.IsFinite(glossness) ? MathF.Max(glossness, 0f) : 1f;
+        float safeMin = Math.Clamp(minRoughness, 0f, 1f);
+        var roughnessLut = new byte[256];
+        FillDepthZwriteRoughnessLut(safeGloss, safeMin, roughnessLut);
+
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bytesPerPixel: 3,
+            colorType: 2,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                PackDepthZwriteRow(src.AsSpan(srcY * srcRowBytes, srcRowBytes), dstRow, width, bytesPerPixel: 3, roughnessLut);
+            });
+    }
+
+    private static void FillDepthZwriteRoughnessLut(float safeGloss, float safeMin, Span<byte> roughnessLut)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            float smoothness = (i / 255f) * safeGloss;
+            float roughness = Math.Clamp(1f - smoothness, safeMin, 1f);
+            roughnessLut[i] = EncodeUnitUnsignedToByte(roughness);
+        }
+    }
+
+    private static void PackDepthZwriteRow(
+        ReadOnlySpan<byte> srcRow,
+        Span<byte> dstRow,
+        int width,
+        int bytesPerPixel,
+        ReadOnlySpan<byte> roughnessLut)
+    {
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += bytesPerPixel)
+        {
+            dstRow[di + 0] = 255;
+            dstRow[di + 1] = roughnessLut[srcRow[si + 3]];
+            dstRow[di + 2] = 0;
+            if (bytesPerPixel == 4)
+            {
+                dstRow[di + 3] = 255;
+            }
+        }
     }
 
     /// <summary>
@@ -243,39 +426,150 @@ public static class TextureChannelPacker
         for (int y = 0; y < height; y++)
         {
             int dstY = flipVertical ? height - 1 - y : y;
-            for (int x = 0; x < width; x++)
-            {
-                int srcIdx = (y * width + x) * 4;
-                int dstIdx = (dstY * width + x) * 4;
-
-                float rLin = SrgbByteToLinear(src[srcIdx + 0]) * colorLinear.X;
-                float gLin = SrgbByteToLinear(src[srcIdx + 1]) * colorLinear.Y;
-                float bLin = SrgbByteToLinear(src[srcIdx + 2]) * colorLinear.Z;
-
-                if (mask is not null)
-                {
-                    float mr = mask[srcIdx + 0] / 255f;
-                    float mg = mask[srcIdx + 1] / 255f;
-                    float mb = mask[srcIdx + 2] / 255f;
-                    rLin += mr * (baseTintLinear.X - rLin);
-                    gLin += mg * (baseTintLinear.Y - gLin);
-                    bLin += mb * (baseTintLinear.Z - bLin);
-                }
-                else
-                {
-                    rLin *= baseTintLinear.X;
-                    gLin *= baseTintLinear.Y;
-                    bLin *= baseTintLinear.Z;
-                }
-
-                output[dstIdx + 0] = LinearToSrgbByte(rLin);
-                output[dstIdx + 1] = LinearToSrgbByte(gLin);
-                output[dstIdx + 2] = LinearToSrgbByte(bLin);
-                output[dstIdx + 3] = stripAlpha ? (byte)255 : src[srcIdx + 3];
-            }
+            ApplyBaseTintRow(
+                src.AsSpan(y * width * 4, width * 4),
+                mask is not null ? mask.AsSpan(y * width * 4, width * 4) : ReadOnlySpan<byte>.Empty,
+                output.AsSpan(dstY * width * 4, width * 4),
+                width,
+                bytesPerPixel: 4,
+                colorLinear,
+                baseTintLinear,
+                stripAlpha);
         }
 
         return output;
+    }
+
+    internal static byte[] EncodeBaseColorPng(
+        RgbaImage mainTex,
+        bool applyBaseTint,
+        RgbaImage? tintMask,
+        Vector3 colorLinear,
+        Vector3 baseTintLinear,
+        MaterialAlphaMode alphaMode,
+        RgbaImage? alignedSpecAlpha,
+        bool isDepthZwrite,
+        float opacityScale,
+        PngCompressionMode compressionMode,
+        bool flipVertical = true)
+    {
+        ArgumentNullException.ThrowIfNull(mainTex);
+        ValidateRgba(mainTex.Pixels, mainTex.Width, mainTex.Height);
+        if (applyBaseTint)
+        {
+            ValidateOptionalMatchingImage(tintMask, mainTex.Width, mainTex.Height, nameof(tintMask));
+        }
+
+        if (alphaMode != MaterialAlphaMode.Opaque && alignedSpecAlpha is not null)
+        {
+            ValidateOptionalMatchingImage(alignedSpecAlpha, mainTex.Width, mainTex.Height, nameof(alignedSpecAlpha));
+        }
+
+        int width = mainTex.Width;
+        int height = mainTex.Height;
+        byte[] src = mainTex.Pixels;
+        byte[]? mask = applyBaseTint ? tintMask?.Pixels : null;
+        byte[]? alphaSrc = alphaMode != MaterialAlphaMode.Opaque ? alignedSpecAlpha?.Pixels : null;
+        int srcRowBytes = width * 4;
+
+        if (!applyBaseTint && alphaMode == MaterialAlphaMode.Opaque)
+        {
+            return EncodePngRgb24FromRgba(src, width, height, compressionMode, flipVertical);
+        }
+
+        if (!applyBaseTint && alphaSrc is null && !isDepthZwrite)
+        {
+            return EncodePngRgba8Optimized(src, width, height, compressionMode, flipVertical);
+        }
+
+        int bpp = alphaMode == MaterialAlphaMode.Opaque ? 3 : 4;
+        byte colorType = bpp == 3 ? (byte)2 : (byte)6;
+
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bpp,
+            colorType,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                ReadOnlySpan<byte> srcRow = src.AsSpan(srcY * srcRowBytes, srcRowBytes);
+
+                if (applyBaseTint)
+                {
+                    ReadOnlySpan<byte> maskRow = mask is not null
+                        ? mask.AsSpan(srcY * srcRowBytes, srcRowBytes)
+                        : ReadOnlySpan<byte>.Empty;
+                    ApplyBaseTintRow(srcRow, maskRow, dstRow, width, bpp, colorLinear, baseTintLinear, stripAlpha: false);
+                }
+                else
+                {
+                    srcRow.CopyTo(dstRow);
+                }
+
+                if (bpp == 4)
+                {
+                    if (alphaSrc is not null)
+                    {
+                        ReadOnlySpan<byte> aRow = alphaSrc.AsSpan(srcY * srcRowBytes, srcRowBytes);
+                        for (int x = 0, o = 0; x < width; x++, o += 4)
+                        {
+                            dstRow[o + 3] = EncodeUnitUnsignedToByte(aRow[o + 1] / 255f);
+                        }
+                    }
+                    else if (isDepthZwrite)
+                    {
+                        for (int x = 0, o = 0; x < width; x++, o += 4)
+                        {
+                            dstRow[o + 3] = EncodeUnitUnsignedToByte((dstRow[o + 3] / 255f) * opacityScale);
+                        }
+                    }
+                }
+            });
+    }
+
+    private static void ApplyBaseTintRow(
+        ReadOnlySpan<byte> srcRow,
+        ReadOnlySpan<byte> maskRow,
+        Span<byte> dstRow,
+        int width,
+        int bytesPerPixel,
+        Vector3 colorLinear,
+        Vector3 baseTintLinear,
+        bool stripAlpha)
+    {
+        bool hasMask = !maskRow.IsEmpty;
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += bytesPerPixel)
+        {
+            float rLin = SrgbByteToLinear(srcRow[si + 0]) * colorLinear.X;
+            float gLin = SrgbByteToLinear(srcRow[si + 1]) * colorLinear.Y;
+            float bLin = SrgbByteToLinear(srcRow[si + 2]) * colorLinear.Z;
+
+            if (hasMask)
+            {
+                float mr = maskRow[si + 0] / 255f;
+                float mg = maskRow[si + 1] / 255f;
+                float mb = maskRow[si + 2] / 255f;
+                rLin += mr * (baseTintLinear.X - rLin);
+                gLin += mg * (baseTintLinear.Y - gLin);
+                bLin += mb * (baseTintLinear.Z - bLin);
+            }
+            else
+            {
+                rLin *= baseTintLinear.X;
+                gLin *= baseTintLinear.Y;
+                bLin *= baseTintLinear.Z;
+            }
+
+            dstRow[di + 0] = LinearToSrgbByte(rLin);
+            dstRow[di + 1] = LinearToSrgbByte(gLin);
+            dstRow[di + 2] = LinearToSrgbByte(bLin);
+            if (bytesPerPixel == 4)
+            {
+                dstRow[di + 3] = stripAlpha ? (byte)255 : srcRow[si + 3];
+            }
+        }
     }
 
     /// <summary>
@@ -367,70 +661,232 @@ public static class TextureChannelPacker
         int width = metallicGlossMap.Width;
         int height = metallicGlossMap.Height;
         byte[] src = metallicGlossMap.Pixels;
+        Span<byte> roughnessLut = stackalloc byte[256];
+        FillMetallicGlossRoughnessLut(glossScale, roughnessLut);
+
         var output = new byte[src.Length];
 
         for (int y = 0; y < height; y++)
         {
             int dstY = flipVertical ? height - 1 - y : y;
-            for (int x = 0; x < width; x++)
-            {
-                int srcIdx = (y * width + x) * 4;
-                int dstIdx = (dstY * width + x) * 4;
-
-                byte metallicByte = src[srcIdx + 0];
-                float smoothness = Math.Clamp((src[srcIdx + 3] / 255f) * glossScale, 0f, 1f);
-                float roughness = 1f - smoothness;
-
-                output[dstIdx + 0] = 255;
-                output[dstIdx + 1] = EncodeUnitUnsignedToByte(roughness);
-                output[dstIdx + 2] = metallicByte;
-                output[dstIdx + 3] = 255;
-            }
+            PackMetallicGlossRow(
+                src.AsSpan(y * width * 4, width * 4),
+                output.AsSpan(dstY * width * 4, width * 4),
+                width,
+                bytesPerPixel: 4,
+                roughnessLut);
         }
 
         return output;
     }
 
+    internal static byte[] EncodeMetallicGlossPng(
+        RgbaImage metallicGlossMap,
+        float glossScale,
+        PngCompressionMode compressionMode,
+        bool flipVertical = true)
+    {
+        ArgumentNullException.ThrowIfNull(metallicGlossMap);
+        ValidateRgba(metallicGlossMap.Pixels, metallicGlossMap.Width, metallicGlossMap.Height);
+
+        int width = metallicGlossMap.Width;
+        int height = metallicGlossMap.Height;
+        byte[] src = metallicGlossMap.Pixels;
+        int srcRowBytes = width * 4;
+        var roughnessLut = new byte[256];
+        FillMetallicGlossRoughnessLut(glossScale, roughnessLut);
+
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bytesPerPixel: 3,
+            colorType: 2,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                PackMetallicGlossRow(src.AsSpan(srcY * srcRowBytes, srcRowBytes), dstRow, width, bytesPerPixel: 3, roughnessLut);
+            });
+    }
+
+    private static void FillMetallicGlossRoughnessLut(float glossScale, Span<byte> roughnessLut)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            float smoothness = Math.Clamp((i / 255f) * glossScale, 0f, 1f);
+            roughnessLut[i] = EncodeUnitUnsignedToByte(1f - smoothness);
+        }
+    }
+
+    private static void PackMetallicGlossRow(
+        ReadOnlySpan<byte> srcRow,
+        Span<byte> dstRow,
+        int width,
+        int bytesPerPixel,
+        ReadOnlySpan<byte> roughnessLut)
+    {
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += bytesPerPixel)
+        {
+            dstRow[di + 0] = 255;
+            dstRow[di + 1] = roughnessLut[srcRow[si + 3]];
+            dstRow[di + 2] = srcRow[si + 0];
+            if (bytesPerPixel == 4)
+            {
+                dstRow[di + 3] = 255;
+            }
+        }
+    }
+
     /// <summary>
     /// Losslessly encodes top-to-bottom RGBA8 pixel data as an opaque RGB24 (color type 2) PNG
-    /// using adaptive None/Sub/Up/Paeth scanline filtering and Optimal zlib compression.
+    /// using Compact compression (adaptive None/Sub/Up/Paeth filtering + Optimal zlib).
     /// </summary>
     public static byte[] EncodePngRgb24FromRgba(ReadOnlySpan<byte> rgba, int width, int height)
+        => EncodePngRgb24FromRgba(rgba, width, height, PngCompressionMode.Compact, flipVertical: false);
+
+    /// <summary>
+    /// Losslessly encodes RGBA8 pixel data as an opaque RGB24 (color type 2) PNG
+    /// using the requested lossless compression preset and optional vertical row flip.
+    /// </summary>
+    public static byte[] EncodePngRgb24FromRgba(
+        ReadOnlySpan<byte> rgba,
+        int width,
+        int height,
+        PngCompressionMode compressionMode,
+        bool flipVertical = false)
     {
         ValidateRgba(rgba, width, height);
-
-        int pixelCount = width * height;
-        var rgb = new byte[pixelCount * 3];
-        for (int i = 0; i < pixelCount; i++)
-        {
-            int si = i * 4;
-            int di = i * 3;
-            rgb[di + 0] = rgba[si + 0];
-            rgb[di + 1] = rgba[si + 1];
-            rgb[di + 2] = rgba[si + 2];
-        }
-
-        return EncodePngAdaptive(rgb, width, height, bytesPerPixel: 3, colorType: 2);
+        return EncodePngFromRgba(rgba, width, height, bytesPerPixel: 3, colorType: 2, compressionMode, flipVertical);
     }
 
     /// <summary>
     /// Losslessly encodes top-to-bottom RGBA8 pixel data into a PNG (color type 6)
-    /// using adaptive None/Sub/Up/Paeth scanline filtering and Optimal zlib compression.
+    /// using Compact compression (adaptive None/Sub/Up/Paeth filtering + Optimal zlib).
     /// </summary>
     public static byte[] EncodePngRgba8Optimized(ReadOnlySpan<byte> rgba, int width, int height)
+        => EncodePngRgba8Optimized(rgba, width, height, PngCompressionMode.Compact, flipVertical: false);
+
+    /// <summary>
+    /// Losslessly encodes RGBA8 pixel data into a PNG (color type 6)
+    /// using the requested lossless compression preset and optional vertical row flip.
+    /// </summary>
+    public static byte[] EncodePngRgba8Optimized(
+        ReadOnlySpan<byte> rgba,
+        int width,
+        int height,
+        PngCompressionMode compressionMode,
+        bool flipVertical = false)
     {
         ValidateRgba(rgba, width, height);
-        return EncodePngAdaptive(rgba, width, height, bytesPerPixel: 4, colorType: 6);
+        return EncodePngFromRgba(rgba, width, height, bytesPerPixel: 4, colorType: 6, compressionMode, flipVertical);
     }
 
-    private static byte[] EncodePngAdaptive(
-        ReadOnlySpan<byte> pixels,
+    private delegate void ScanlineWriter(int y, Span<byte> destinationRow);
+
+    private static byte[] EncodePngFromRgba(
+        ReadOnlySpan<byte> rgba,
         int width,
         int height,
         int bytesPerPixel,
-        byte colorType)
+        byte colorType,
+        PngCompressionMode compressionMode,
+        bool flipVertical)
     {
-        using var ms = new MemoryStream();
+        ValidateCompressionMode(compressionMode);
+
+        using MemoryStream ms = BeginPngStream(width, height, bytesPerPixel, colorType, compressionMode, out int idatHeaderOffset);
+        if (compressionMode == PngCompressionMode.Fast)
+        {
+            CompressRgbaFastSub(ms, rgba, width, height, bytesPerPixel, flipVertical);
+        }
+        else
+        {
+            CompressRgbaCompactAdaptive(ms, rgba, width, height, bytesPerPixel, flipVertical);
+        }
+
+        return FinishPngStream(ms, idatHeaderOffset);
+    }
+
+    private static byte[] EncodePngFromScanlines(
+        int width,
+        int height,
+        int bytesPerPixel,
+        byte colorType,
+        PngCompressionMode compressionMode,
+        ScanlineWriter writeRow)
+    {
+        ValidateCompressionMode(compressionMode);
+
+        using MemoryStream ms = BeginPngStream(width, height, bytesPerPixel, colorType, compressionMode, out int idatHeaderOffset);
+        int rowBytes = width * bytesPerPixel;
+
+        if (compressionMode == PngCompressionMode.Fast)
+        {
+            byte[] curRow = new byte[rowBytes];
+            byte[] outRow = new byte[1 + rowBytes];
+            outRow[0] = 1; // PNG Sub filter
+
+            using var zlib = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true);
+            for (int y = 0; y < height; y++)
+            {
+                writeRow(y, curRow);
+                ApplySubFilter(curRow, outRow, bytesPerPixel);
+                zlib.Write(outRow, 0, outRow.Length);
+            }
+        }
+        else
+        {
+            byte[] curRow = new byte[rowBytes];
+            byte[] prevRow = new byte[rowBytes];
+            byte[] candSub = new byte[1 + rowBytes];
+            byte[] candUp = new byte[1 + rowBytes];
+            byte[] candPaeth = new byte[1 + rowBytes];
+            candSub[0] = 1;
+            candUp[0] = 2;
+            candPaeth[0] = 4;
+
+            using var zlib = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true);
+            for (int y = 0; y < height; y++)
+            {
+                writeRow(y, curRow);
+                WriteBestAdaptiveScanline(
+                    zlib,
+                    curRow,
+                    y > 0 ? prevRow : ReadOnlySpan<byte>.Empty,
+                    bytesPerPixel,
+                    candSub,
+                    candUp,
+                    candPaeth);
+                (prevRow, curRow) = (curRow, prevRow);
+            }
+        }
+
+        return FinishPngStream(ms, idatHeaderOffset);
+    }
+
+    private static void ValidateCompressionMode(PngCompressionMode compressionMode)
+    {
+        if (compressionMode is not (PngCompressionMode.Fast or PngCompressionMode.Compact))
+        {
+            throw new ArgumentOutOfRangeException(nameof(compressionMode), compressionMode, "Unsupported PNG compression mode.");
+        }
+    }
+
+    private static MemoryStream BeginPngStream(
+        int width,
+        int height,
+        int bytesPerPixel,
+        byte colorType,
+        PngCompressionMode compressionMode,
+        out int idatHeaderOffset)
+    {
+        long rawBytes = (long)width * height * bytesPerPixel;
+        long estimated = compressionMode == PngCompressionMode.Fast
+            ? rawBytes / 2 + 1024
+            : rawBytes / 3 + 1024;
+        int initialCapacity = (int)Math.Clamp(estimated, 1024, 16 * 1024 * 1024);
+
+        var ms = new MemoryStream(initialCapacity);
         ms.Write(PngSignature);
 
         Span<byte> ihdr = stackalloc byte[13];
@@ -443,89 +899,225 @@ public static class TextureChannelPacker
         ihdr[12] = 0;
         WritePngChunk(ms, "IHDR", ihdr);
 
-        int rowBytes = width * bytesPerPixel;
-        byte[] candSub = new byte[rowBytes];
-        byte[] candUp = new byte[rowBytes];
-        byte[] candPaeth = new byte[rowBytes];
+        idatHeaderOffset = (int)ms.Position;
+        Span<byte> idatHeader = stackalloc byte[8];
+        idatHeader[..4].Clear();
+        Encoding.ASCII.GetBytes("IDAT", idatHeader.Slice(4, 4));
+        ms.Write(idatHeader);
+        return ms;
+    }
 
-        byte[] idatPayload;
-        using (var compressed = new MemoryStream())
-        {
-            using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
-            {
-                for (int y = 0; y < height; y++)
-                {
-                    ReadOnlySpan<byte> curRow = pixels.Slice(y * rowBytes, rowBytes);
-                    ReadOnlySpan<byte> prevRow = y > 0 ? pixels.Slice((y - 1) * rowBytes, rowBytes) : ReadOnlySpan<byte>.Empty;
+    private static byte[] FinishPngStream(MemoryStream ms, int idatHeaderOffset)
+    {
+        int idatTypeOffset = idatHeaderOffset + 4;
+        int idatDataStart = idatHeaderOffset + 8;
+        int idatLength = (int)ms.Position - idatDataStart;
 
-                    long scoreNone = 0;
-                    long scoreSub = 0;
-                    long scoreUp = 0;
-                    long scorePaeth = 0;
+        byte[] buffer = ms.GetBuffer();
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(idatHeaderOffset, 4), (uint)idatLength);
+        uint crc = ComputeCrc32(buffer.AsSpan(idatTypeOffset, 4), buffer.AsSpan(idatDataStart, idatLength));
 
-                    for (int x = 0; x < rowBytes; x++)
-                    {
-                        byte cur = curRow[x];
-                        byte a = x >= bytesPerPixel ? curRow[x - bytesPerPixel] : (byte)0;
-                        byte b = y > 0 ? prevRow[x] : (byte)0;
-                        byte c = (x >= bytesPerPixel && y > 0) ? prevRow[x - bytesPerPixel] : (byte)0;
-
-                        scoreNone += SignedByteAbs(cur);
-
-                        byte fSub = unchecked((byte)(cur - a));
-                        candSub[x] = fSub;
-                        scoreSub += SignedByteAbs(fSub);
-
-                        byte fUp = unchecked((byte)(cur - b));
-                        candUp[x] = fUp;
-                        scoreUp += SignedByteAbs(fUp);
-
-                        byte fPaeth = unchecked((byte)(cur - PaethPredictor(a, b, c)));
-                        candPaeth[x] = fPaeth;
-                        scorePaeth += SignedByteAbs(fPaeth);
-                    }
-
-                    byte bestFilter = 0;
-                    long bestScore = scoreNone;
-                    if (scoreSub < bestScore)
-                    {
-                        bestScore = scoreSub;
-                        bestFilter = 1;
-                    }
-                    if (scoreUp < bestScore)
-                    {
-                        bestScore = scoreUp;
-                        bestFilter = 2;
-                    }
-                    if (scorePaeth < bestScore)
-                    {
-                        bestFilter = 4;
-                    }
-
-                    zlib.WriteByte(bestFilter);
-                    switch (bestFilter)
-                    {
-                        case 0:
-                            zlib.Write(curRow);
-                            break;
-                        case 1:
-                            zlib.Write(candSub);
-                            break;
-                        case 2:
-                            zlib.Write(candUp);
-                            break;
-                        default:
-                            zlib.Write(candPaeth);
-                            break;
-                    }
-                }
-            }
-            idatPayload = compressed.ToArray();
-        }
-
-        WritePngChunk(ms, "IDAT", idatPayload);
+        Span<byte> crcBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, crc);
+        ms.Write(crcBytes);
         WritePngChunk(ms, "IEND", ReadOnlySpan<byte>.Empty);
         return ms.ToArray();
+    }
+
+    private static void CompressRgbaFastSub(
+        Stream output,
+        ReadOnlySpan<byte> rgba,
+        int width,
+        int height,
+        int bytesPerPixel,
+        bool flipVertical)
+    {
+        int rgbaRowBytes = width * 4;
+        int rowBytes = width * bytesPerPixel;
+        byte[] outRow = new byte[1 + rowBytes];
+        outRow[0] = 1; // PNG Sub filter
+
+        using var zlib = new ZLibStream(output, CompressionLevel.Fastest, leaveOpen: true);
+        if (bytesPerPixel == 3)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                ReadOnlySpan<byte> rgbaRow = rgba.Slice(srcY * rgbaRowBytes, rgbaRowBytes);
+
+                outRow[1] = rgbaRow[0];
+                outRow[2] = rgbaRow[1];
+                outRow[3] = rgbaRow[2];
+
+                for (int x = 1, si = 4, di = 4; x < width; x++, si += 4, di += 3)
+                {
+                    outRow[di + 0] = unchecked((byte)(rgbaRow[si + 0] - rgbaRow[si - 4]));
+                    outRow[di + 1] = unchecked((byte)(rgbaRow[si + 1] - rgbaRow[si - 3]));
+                    outRow[di + 2] = unchecked((byte)(rgbaRow[si + 2] - rgbaRow[si - 2]));
+                }
+
+                zlib.Write(outRow, 0, outRow.Length);
+            }
+            return;
+        }
+
+        for (int y = 0; y < height; y++)
+        {
+            int srcY = flipVertical ? height - 1 - y : y;
+            ReadOnlySpan<byte> curRow = rgba.Slice(srcY * rgbaRowBytes, rgbaRowBytes);
+            ApplySubFilter(curRow, outRow, bytesPerPixel: 4);
+            zlib.Write(outRow, 0, outRow.Length);
+        }
+    }
+
+    private static void CompressRgbaCompactAdaptive(
+        Stream output,
+        ReadOnlySpan<byte> rgba,
+        int width,
+        int height,
+        int bytesPerPixel,
+        bool flipVertical)
+    {
+        int rgbaRowBytes = width * 4;
+        int rowBytes = width * bytesPerPixel;
+        byte[]? curRgb = bytesPerPixel == 3 ? new byte[rowBytes] : null;
+        byte[]? prevRgb = bytesPerPixel == 3 ? new byte[rowBytes] : null;
+        byte[] candSub = new byte[1 + rowBytes];
+        byte[] candUp = new byte[1 + rowBytes];
+        byte[] candPaeth = new byte[1 + rowBytes];
+        candSub[0] = 1;
+        candUp[0] = 2;
+        candPaeth[0] = 4;
+
+        using var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true);
+        for (int y = 0; y < height; y++)
+        {
+            int srcY = flipVertical ? height - 1 - y : y;
+            ReadOnlySpan<byte> curRow = ExtractScanline(rgba.Slice(srcY * rgbaRowBytes, rgbaRowBytes), width, curRgb);
+            ReadOnlySpan<byte> prevRow;
+            if (y == 0)
+            {
+                prevRow = ReadOnlySpan<byte>.Empty;
+            }
+            else if (bytesPerPixel == 3)
+            {
+                prevRow = prevRgb;
+            }
+            else
+            {
+                int prevSrcY = flipVertical ? height - y : y - 1;
+                prevRow = rgba.Slice(prevSrcY * rgbaRowBytes, rgbaRowBytes);
+            }
+
+            WriteBestAdaptiveScanline(zlib, curRow, prevRow, bytesPerPixel, candSub, candUp, candPaeth);
+
+            if (bytesPerPixel == 3)
+            {
+                (prevRgb, curRgb) = (curRgb, prevRgb);
+            }
+        }
+    }
+
+    private static void ApplySubFilter(ReadOnlySpan<byte> curRow, byte[] outRow, int bytesPerPixel)
+    {
+        for (int x = 0; x < bytesPerPixel; x++)
+        {
+            outRow[1 + x] = curRow[x];
+        }
+
+        for (int x = bytesPerPixel; x < curRow.Length; x++)
+        {
+            outRow[1 + x] = unchecked((byte)(curRow[x] - curRow[x - bytesPerPixel]));
+        }
+    }
+
+    private static void WriteBestAdaptiveScanline(
+        Stream zlib,
+        ReadOnlySpan<byte> curRow,
+        ReadOnlySpan<byte> prevRow,
+        int bytesPerPixel,
+        byte[] candSub,
+        byte[] candUp,
+        byte[] candPaeth)
+    {
+        bool hasPrev = !prevRow.IsEmpty;
+        long scoreNone = 0;
+        long scoreSub = 0;
+        long scoreUp = 0;
+        long scorePaeth = 0;
+
+        for (int x = 0; x < curRow.Length; x++)
+        {
+            byte cur = curRow[x];
+            byte a = x >= bytesPerPixel ? curRow[x - bytesPerPixel] : (byte)0;
+            byte b = hasPrev ? prevRow[x] : (byte)0;
+            byte c = (x >= bytesPerPixel && hasPrev) ? prevRow[x - bytesPerPixel] : (byte)0;
+
+            scoreNone += SignedByteAbs(cur);
+
+            byte fSub = unchecked((byte)(cur - a));
+            candSub[1 + x] = fSub;
+            scoreSub += SignedByteAbs(fSub);
+
+            byte fUp = unchecked((byte)(cur - b));
+            candUp[1 + x] = fUp;
+            scoreUp += SignedByteAbs(fUp);
+
+            byte fPaeth = unchecked((byte)(cur - PaethPredictor(a, b, c)));
+            candPaeth[1 + x] = fPaeth;
+            scorePaeth += SignedByteAbs(fPaeth);
+        }
+
+        byte bestFilter = 0;
+        long bestScore = scoreNone;
+        if (scoreSub < bestScore)
+        {
+            bestScore = scoreSub;
+            bestFilter = 1;
+        }
+        if (scoreUp < bestScore)
+        {
+            bestScore = scoreUp;
+            bestFilter = 2;
+        }
+        if (scorePaeth < bestScore)
+        {
+            bestFilter = 4;
+        }
+
+        switch (bestFilter)
+        {
+            case 0:
+                zlib.WriteByte(0);
+                zlib.Write(curRow);
+                break;
+            case 1:
+                zlib.Write(candSub, 0, candSub.Length);
+                break;
+            case 2:
+                zlib.Write(candUp, 0, candUp.Length);
+                break;
+            default:
+                zlib.Write(candPaeth, 0, candPaeth.Length);
+                break;
+        }
+    }
+
+    private static ReadOnlySpan<byte> ExtractScanline(ReadOnlySpan<byte> rgbaRow, int width, byte[]? rgbDest)
+    {
+        if (rgbDest is null)
+        {
+            return rgbaRow;
+        }
+
+        for (int x = 0, si = 0, di = 0; x < width; x++, si += 4, di += 3)
+        {
+            rgbDest[di + 0] = rgbaRow[si + 0];
+            rgbDest[di + 1] = rgbaRow[si + 1];
+            rgbDest[di + 2] = rgbaRow[si + 2];
+        }
+
+        return rgbDest;
     }
 
     private static int SignedByteAbs(byte v) => v <= 128 ? v : 256 - v;
@@ -543,10 +1135,17 @@ public static class TextureChannelPacker
         return pb <= pc ? b : c;
     }
 
-    private static float SrgbByteToLinear(byte value)
+    private static float SrgbByteToLinear(byte value) => SrgbToLinearLut[value];
+
+    private static float[] BuildSrgbToLinearLut()
     {
-        float s = value / 255f;
-        return s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+        var lut = new float[256];
+        for (int i = 0; i < 256; i++)
+        {
+            float s = i / 255f;
+            lut[i] = s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+        }
+        return lut;
     }
 
     private static byte LinearToSrgbByte(float linear)
