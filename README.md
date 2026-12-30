@@ -34,7 +34,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 ## Installation
 
 ### 1. SPT 5.0 Client Mod
-1. Download `InspectExport-0.1.0-spt5.0-mod.zip` from the Releases page.
+1. Download `InspectExport-0.1.1-spt5.0-mod.zip` from the Releases page.
 2. Extract the archive into your SPT 5.0 root folder so the plugin files land in:
    ```text
    BepInEx\plugins\InspectExport\
@@ -46,8 +46,8 @@ Export any weapon or item directly from your in-game preview into a self-contain
 > - Texture resolution follows your graphics settings: exported textures match your active in-game Texture Quality setting. Set Texture Quality to High for full-resolution exports (Medium and Low export smaller mip levels).
 
 ### 2. Companion Blender Extension (4.2+ / 5.3+)
-1. Download `InspectExport-0.1.0-blender-extension.zip` from the Releases page.
-2. In Blender, open Edit -> Preferences -> Get Extensions -> Install from Disk... and choose `InspectExport-0.1.0-blender-extension.zip`.
+1. Download `InspectExport-0.1.1-blender-extension.zip` from the Releases page.
+2. In Blender, open Edit -> Preferences -> Get Extensions -> Install from Disk... and choose `InspectExport-0.1.1-blender-extension.zip`.
 3. In the 3D Viewport, press `N` to open the sidebar, switch to the Inspect Export tab, and click Import Latest.
 
 *(Optional: any exported `.glb` also opens directly in standard glTF 2.0 viewers or via File -> Import -> Inspect Export (.glb).)*

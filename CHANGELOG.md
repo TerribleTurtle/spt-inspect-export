@@ -4,6 +4,17 @@ All notable changes to Inspect Export are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-30
+
+Fixes blacked-out textures on weapons whose game meshes include black vertex colors (such as the Howa Type 20).
+
+### SPT 5.0 Client Mod
+- Stripped Unity vertex colors (`COLOR_0`) from Blender-ready `.glb` exports so game meshes with black `(0, 0, 0)` vertex color streams no longer darken base color textures in Blender or other glTF 2.0 viewers.
+- Updated the `[BepInPlugin]` display name to `TerribleTurtle-InspectExport`.
+
+### Companion Blender Extension (4.2+ / 5.3+)
+- Added automatic cleanup on `.glb` import that bypasses glTF `Attribute -> Mix (Multiply)` vertex-color nodes on `Principled BSDF.Base Color`, fixing already-exported `0.1.0` `.glb` files without manual shader edits.
+
 ## [0.1.0] - 2026-12-30
 
 Initial public release of the SPT 5.0 client exporter and companion Blender (4.2+ / 5.3+) studio extension.
