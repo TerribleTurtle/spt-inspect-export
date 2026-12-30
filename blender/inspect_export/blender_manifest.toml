@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "inspect_export"
-version = "0.1.1"
+version = "0.2.0"
 name = "Inspect Export"
 tagline = "Import and inspect SPT 5.0 weapon and item GLB exports"
 maintainer = "TerribleTurtle"

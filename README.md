@@ -12,6 +12,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 
 ### In-Game SPT 5.0 Client Mod
 - Native export buttons: adds an `EXPORT` button to the Inspect window caption bar (automatically spaced alongside other UI mods such as `UIFixes`) and an `EXPORT GLB` button next to `BACK` in Edit Preset and Weapon Modding.
+- Non-blocking background exports: captures the 3D preview on the main thread in a brief hitch and finishes `.bundle` parsing, parallel lossless PNG compression, and `.glb` writing in the background, so you can close the Inspect window right away.
 - Clean, modular parts: groups attachment sub-parts under each primary part, keeps base weapon internals separate for exploded views, and preserves both occupied and empty `mod_*` mounting sockets with exact alignment.
 - Ready-to-render materials: embeds lossless PNG textures directly inside each `.glb`, decodes normal maps and surface roughness for Blender Principled BSDF, and sets up transparent optic glass.
 - Vanilla and custom mod support: works with standard SPT 5.0 items as well as custom modded weapons and attachments.
@@ -34,7 +35,7 @@ Export any weapon or item directly from your in-game preview into a self-contain
 ## Installation
 
 ### 1. SPT 5.0 Client Mod
-1. Download `InspectExport-0.1.1-spt5.0-mod.zip` from the Releases page.
+1. Download `InspectExport-0.2.0-spt5.0-mod.zip` from the Releases page.
 2. Extract the archive into your SPT 5.0 root folder so the plugin files land in:
    ```text
    BepInEx\plugins\InspectExport\
@@ -46,8 +47,8 @@ Export any weapon or item directly from your in-game preview into a self-contain
 > - Texture resolution follows your graphics settings: exported textures match your active in-game Texture Quality setting. Set Texture Quality to High for full-resolution exports (Medium and Low export smaller mip levels).
 
 ### 2. Companion Blender Extension (4.2+ / 5.3+)
-1. Download `InspectExport-0.1.1-blender-extension.zip` from the Releases page.
-2. In Blender, open Edit -> Preferences -> Get Extensions -> Install from Disk... and choose `InspectExport-0.1.1-blender-extension.zip`.
+1. Download `InspectExport-0.2.0-blender-extension.zip` from the Releases page.
+2. In Blender, open Edit -> Preferences -> Get Extensions -> Install from Disk... and choose `InspectExport-0.2.0-blender-extension.zip`.
 3. In the 3D Viewport, press `N` to open the sidebar, switch to the Inspect Export tab, and click Import Latest.
 
 *(Optional: any exported `.glb` also opens directly in standard glTF 2.0 viewers or via File -> Import -> Inspect Export (.glb).)*
