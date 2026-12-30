@@ -1,0 +1,22 @@
+# .NET build artifacts
+bin/
+obj/
+dist/
+TestResults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+.vscode/
+
+# Python / Blender test artifacts
+__pycache__/
+*.py[cod]
+*.blend1
+
+# Local export outputs
+exports/
+*.glb
+*.gltf
