@@ -43,6 +43,19 @@ def get_extra_str(extras: Mapping[str, object] | None, key: str, default: str = 
     return value if isinstance(value, str) else default
 
 
+def get_view3d_region_data(context: bpy.types.Context | None) -> bpy.types.RegionView3D | None:
+    """Returns active RegionView3D even when called from a VIEW_3D UI sidebar region."""
+    if context is None:
+        return None
+    r3d = getattr(context, "region_data", None)
+    if r3d is not None:
+        return r3d
+    space = getattr(context, "space_data", None)
+    if space is not None and space.type == "VIEW_3D":
+        return getattr(space, "region_3d", None)
+    return None
+
+
 def select_only_object(context: bpy.types.Context, obj: bpy.types.Object) -> None:
     """Safely deselects active ViewLayer selection and selects obj without crashing on unlinked/hidden objects."""
     for selected in list(context.selected_objects):
@@ -50,8 +63,36 @@ def select_only_object(context: bpy.types.Context, obj: bpy.types.Object) -> Non
     if obj.hide_viewport:
         obj.hide_viewport = False
     if obj.name in context.view_layer.objects:
-        obj.select_set(True)
+        obj.hide_set(False)
+        if obj.visible_get(view_layer=context.view_layer):
+            obj.select_set(True)
         context.view_layer.objects.active = obj
+
+
+def select_item_hierarchy(context: bpy.types.Context, root: bpy.types.Object) -> int:
+    """Selects root (as active) plus all visible mesh parts so the whole weapon highlights cleanly."""
+    for selected in list(context.selected_objects):
+        selected.select_set(False)
+
+    selected_count = 0
+    view_layer = context.view_layer
+    view_objs = view_layer.objects
+    for obj in iter_subtree(root):
+        if obj == root:
+            if obj.hide_viewport:
+                obj.hide_viewport = False
+            if obj.name in view_objs:
+                obj.hide_set(False)
+                if obj.visible_get(view_layer=view_layer):
+                    obj.select_set(True)
+                    selected_count += 1
+        elif obj.type == "MESH" and obj.name in view_objs and obj.visible_get(view_layer=view_layer):
+            obj.select_set(True)
+            selected_count += 1
+
+    if root.name in view_objs:
+        view_objs.active = root
+    return selected_count
 
 
 def get_material_shader_name(mat: bpy.types.Material | None) -> str:

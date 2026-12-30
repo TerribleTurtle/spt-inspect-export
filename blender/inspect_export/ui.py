@@ -1,4 +1,4 @@
-"""3D View sidebar UI for Inspect Export — ordered for beginner-friendly inspection & lookdev."""
+"""3D View sidebar UI for Inspect Export — aligned with Blender 4.2/5.x Human Interface Guidelines."""
 
 import bpy
 
@@ -60,6 +60,9 @@ class VIEW3D_PT_inspect_export_import(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Inspect Export"
 
+    def draw_header(self, _context: bpy.types.Context) -> None:
+        self.layout.operator("inspect_export.open_preferences", text="", icon="PREFERENCES", emboss=False)
+
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         state = context.scene.inspect_export
@@ -68,15 +71,28 @@ class VIEW3D_PT_inspect_export_import(bpy.types.Panel):
 
         item_box = layout.box()
         if active_root is not None:
-            clean_name = metadata.strip_blender_dup_suffix(active_root.name)
-            header = item_box.row(align=True)
-            header.label(text=clean_name, icon="OBJECT_DATA")
             if len(scene_roots) > 1:
-                header.operator("inspect_export.cycle_item", text="", icon="ARROW_LEFTRIGHT")
+                item_box.prop(state, "active_item_selector", text="")
+            else:
+                clean_name = metadata.strip_blender_dup_suffix(active_root.name)
+                item_box.label(text=clean_name, icon="OBJECT_DATA")
 
             actions = item_box.row(align=True)
             actions.operator("inspect_export.select_item_root", text="Select Weapon", icon="RESTRICT_SELECT_OFF")
-            actions.operator("inspect_export.frame_active_item", text="Frame", icon="CAMERA_DATA")
+            actions.operator("inspect_export.focus_viewport", text="Center View", icon="VIEW_ZOOM")
+
+            # Slim always-accessible View quick bar
+            space = getattr(context, "space_data", None)
+            cur_shading = space.shading.type if (space is not None and space.type == "VIEW_3D") else ""
+            view_row = item_box.row(align=True)
+            for mode_id, label in (("SOLID", "Solid"), ("MATERIAL", "Mat"), ("RENDERED", "Render")):
+                op = view_row.operator(
+                    "inspect_export.set_viewport_shading",
+                    text=label,
+                    depress=(cur_shading == mode_id),
+                )
+                op.mode = mode_id
+            view_row.operator("inspect_export.toggle_camera_view", text="", icon="VIEW_CAMERA")
         else:
             item_box.label(text="Import a weapon or item to start", icon="INFO")
 
@@ -84,25 +100,37 @@ class VIEW3D_PT_inspect_export_import(bpy.types.Panel):
         row.operator("inspect_export.import_latest", icon="IMPORT")
         row.operator("inspect_export.import_file", text="Browse...", icon="FILEBROWSER")
 
-        is_list_open = state.show_export_list or active_root is None
-        toggle_row = layout.row(align=True)
-        toggle_icon = "TRIA_DOWN" if is_list_open else "TRIA_RIGHT"
-        file_count = len(state.export_files)
-        label = f"Export Folder ({file_count})" if file_count > 0 else "Export Folder"
-        toggle_row.prop(state, "show_export_list", text=label, icon=toggle_icon, emboss=False)
-        toggle_row.operator("inspect_export.refresh_exports", text="", icon="FILE_REFRESH")
 
-        if is_list_open:
-            layout.template_list(
-                "INSPECTEXPORT_UL_export_files",
-                "",
-                state,
-                "export_files",
-                state,
-                "export_file_index",
-                rows=3,
-            )
-            layout.operator("inspect_export.import_selected", icon="CHECKMARK")
+class VIEW3D_PT_inspect_export_export_folder(bpy.types.Panel):
+    bl_idname = "VIEW3D_PT_inspect_export_export_folder"
+    bl_label = "Export Folder"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Inspect Export"
+    bl_parent_id = "VIEW3D_PT_inspect_export_import"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw_header(self, context: bpy.types.Context) -> None:
+        count = len(context.scene.inspect_export.export_files)
+        if count > 0:
+            self.layout.label(text=f"({count})")
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        state = context.scene.inspect_export
+
+        layout.template_list(
+            "INSPECTEXPORT_UL_export_files",
+            "",
+            state,
+            "export_files",
+            state,
+            "export_file_index",
+            rows=3,
+        )
+        row = layout.row(align=True)
+        row.operator("inspect_export.import_selected", icon="CHECKMARK")
+        row.operator("inspect_export.refresh_exports", text="", icon="FILE_REFRESH")
 
 
 class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
@@ -112,13 +140,15 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Inspect Export"
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return metadata.resolve_active_item_root(context) is not None
+
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         state = context.scene.inspect_export
         active_root = metadata.resolve_active_item_root(context)
-
         if active_root is None:
-            layout.label(text="Import an item first", icon="INFO")
             return
 
         row = layout.row(align=True)
@@ -133,7 +163,7 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
             ("EMPTY_SOCKETS", "Empty Slots"),
         )
         for cat_id, label in categories:
-            objs = inspection.get_category_objects(active_root, cat_id)
+            objs = inspection.get_cached_category_objects(active_root, cat_id)
             hidden = bool(objs) and all(obj.hide_viewport for obj in objs)
             icon = "HIDE_ON" if hidden else "HIDE_OFF"
             op = grid.operator(
@@ -155,28 +185,23 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Inspect Export"
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return metadata.resolve_active_item_root(context) is not None
+
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         state = context.scene.inspect_export
         active_root = metadata.resolve_active_item_root(context)
+        if active_root is None:
+            return
 
         studio_box = layout.box()
         studio_box.label(text="Studio & Render", icon="LIGHT_AREA")
 
         row = studio_box.row(align=True)
         row.operator("inspect_export.setup_studio", icon="WORLD")
-        row.operator("inspect_export.toggle_camera_view", text="Camera View", icon="VIEW_CAMERA")
-
-        space = getattr(context, "space_data", None)
-        cur_shading = space.shading.type if (space is not None and space.type == "VIEW_3D") else ""
-        shade_row = studio_box.row(align=True)
-        for mode_id, label in (("SOLID", "Solid"), ("MATERIAL", "Material"), ("RENDERED", "Rendered")):
-            op = shade_row.operator(
-                "inspect_export.set_viewport_shading",
-                text=label,
-                depress=(cur_shading == mode_id),
-            )
-            op.mode = mode_id
+        row.operator("inspect_export.frame_active_item", text="Frame Camera", icon="CAMERA_DATA")
 
         preset_row = studio_box.row(align=True)
         op_4k = preset_row.operator("inspect_export.apply_render_preset", text="4K Cycles", icon="RENDER_STILL")
@@ -188,9 +213,6 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
 
         mat_box = layout.box()
         mat_box.label(text="Surface & Materials", icon="MATERIAL")
-        if active_root is None:
-            mat_box.label(text="Import an item first", icon="INFO")
-            return
 
         scope_row = mat_box.row(align=True)
         scope_row.prop(state, "material_target_scope", expand=True)
@@ -203,28 +225,46 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
         if state.material_target_scope == "PART":
             if part_target is not None:
                 shared_count = lookdev.count_parts_sharing_materials(active_root, part_target)
-                suffix = f" (shared by {shared_count} parts)" if shared_count > 1 else ""
+                suffix = f" ({shared_count} parts share mat)" if shared_count > 1 else ""
                 mat_box.label(
-                    text=f"Part: {metadata.strip_blender_dup_suffix(part_target.name)}{suffix}",
+                    text=f"{metadata.strip_blender_dup_suffix(part_target.name)}{suffix}",
                     icon="MESH_DATA",
                 )
             else:
-                mat_box.label(text="Click a mesh part (falling back to whole weapon)", icon="INFO")
+                mat_box.label(text="Click a mesh part (currently editing whole weapon)", icon="INFO")
+
+        sliders = mat_box.column(align=True)
+        sliders.use_property_split = True
+        sliders.use_property_decorate = False
 
         if weapon_mats:
-            mat_box.prop(state, "weapon_roughness_mult", text="Roughness", slider=True)
-            mat_box.prop(state, "detail_sharpness", text="Detail Sharpness", slider=True)
+            r_row = sliders.row(align=True)
+            r_row.prop(state, "weapon_roughness_mult", text="Roughness", slider=True)
+            r_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "ROUGHNESS"
+
+            s_row = sliders.row(align=True)
+            s_row.prop(state, "detail_sharpness", text="Sharpness", slider=True)
+            s_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "SHARPNESS"
 
         if glass_mats:
             mat_box.separator()
             mat_box.label(text=f"Glass ({len(glass_mats)})", icon="MOD_OPACITY")
-            mat_box.prop(state, "glass_transmission", slider=True)
-            mat_box.prop(state, "glass_opacity", slider=True)
+            g_sliders = mat_box.column(align=True)
+            g_sliders.use_property_split = True
+            g_sliders.use_property_decorate = False
+
+            t_row = g_sliders.row(align=True)
+            t_row.prop(state, "glass_transmission", text="Clarity", slider=True)
+            t_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "GLASS_TRANS"
+
+            o_row = g_sliders.row(align=True)
+            o_row.prop(state, "glass_opacity", text="Opacity", slider=True)
+            o_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "GLASS_OPACITY"
 
         if not weapon_mats and not glass_mats:
             mat_box.label(text="No adjustable weapon or glass materials on selection", icon="INFO")
 
-        mat_box.operator("inspect_export.reset_materials", text="Reset Materials", icon="LOOP_BACK")
+        mat_box.operator("inspect_export.reset_materials", text="Reset All Materials", icon="LOOP_BACK")
 
 
 class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
@@ -235,13 +275,15 @@ class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
     bl_category = "Inspect Export"
     bl_options = {"DEFAULT_CLOSED"}
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return metadata.resolve_active_item_root(context) is not None
+
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         state = context.scene.inspect_export
         active_root = metadata.resolve_active_item_root(context)
-
         if active_root is None:
-            layout.label(text="Import an item first", icon="INFO")
             return
 
         empties = [s for s in metadata.iter_item_sockets(active_root) if s.type == "EMPTY"]
@@ -291,6 +333,7 @@ CLASSES = (
     INSPECTEXPORT_UL_export_files,
     INSPECTEXPORT_UL_sockets,
     VIEW3D_PT_inspect_export_import,
+    VIEW3D_PT_inspect_export_export_folder,
     VIEW3D_PT_inspect_export_inspect,
     VIEW3D_PT_inspect_export_lookdev,
     VIEW3D_PT_inspect_export_sockets,

@@ -125,8 +125,9 @@ def import_glb_file(
     metadata.select_only_object(context, root)
     context.view_layer.update()
 
-    from . import sockets
+    from . import inspection, sockets
 
+    inspection.invalidate_ui_cache()
     sockets.sync_socket_list(context, root)
     return root
 
@@ -134,8 +135,15 @@ def import_glb_file(
 class INSPECTEXPORT_OT_select_item_root(bpy.types.Operator):
     bl_idname = "inspect_export.select_item_root"
     bl_label = "Select Weapon"
-    bl_description = "Select the entire weapon/item root (press G to move, R to rotate)"
+    bl_description = "Highlight the entire weapon (root active for G move / R rotate)"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if metadata.resolve_active_item_root(context) is None:
+            cls.poll_message_set("Import an InspectExport weapon or item first")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = metadata.resolve_active_item_root(context)
@@ -144,38 +152,64 @@ class INSPECTEXPORT_OT_select_item_root(bpy.types.Operator):
             return {"CANCELLED"}
 
         metadata.remember_active_item(context, root)
-        metadata.select_only_object(context, root)
+        count = metadata.select_item_hierarchy(context, root)
         from . import sockets
 
         sockets.sync_socket_list(context, root)
-        self.report({"INFO"}, f"Selected whole item '{metadata.strip_blender_dup_suffix(root.name)}'")
+        self.report({"INFO"}, f"Selected '{metadata.strip_blender_dup_suffix(root.name)}' ({count} object(s))")
         return {"FINISHED"}
 
 
-class INSPECTEXPORT_OT_cycle_item(bpy.types.Operator):
-    bl_idname = "inspect_export.cycle_item"
-    bl_label = "Next Item"
-    bl_description = "Switch active control to the next imported InspectExport item in the scene"
-    bl_options = {"REGISTER", "UNDO"}
+class INSPECTEXPORT_OT_focus_viewport(bpy.types.Operator):
+    bl_idname = "inspect_export.focus_viewport"
+    bl_label = "Center View"
+    bl_description = "Center and zoom your 3D Viewport orbit pivot onto the active weapon"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if metadata.resolve_active_item_root(context) is None:
+            cls.poll_message_set("Import an InspectExport weapon or item first")
+            return False
+        if metadata.get_view3d_region_data(context) is None:
+            cls.poll_message_set("Requires an interactive 3D Viewport")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        roots = metadata.list_scene_item_roots(context)
-        if not roots:
-            self.report({"WARNING"}, "No imported InspectExport items in scene")
+        root = metadata.resolve_active_item_root(context)
+        region_3d = metadata.get_view3d_region_data(context)
+        if root is None or region_3d is None:
+            self.report({"WARNING"}, "Requires an active item in a 3D Viewport")
             return {"CANCELLED"}
 
-        current = metadata.resolve_active_item_root(context)
-        next_idx = 0
-        if current in roots:
-            next_idx = (roots.index(current) + 1) % len(roots)
-        target = roots[next_idx]
+        bounds = metadata.compute_subtree_world_aabb(root)
+        if bounds is None:
+            self.report({"WARNING"}, "Active item has no mesh geometry to focus")
+            return {"CANCELLED"}
 
-        context.scene.inspect_export.active_item_name = target.name
-        metadata.select_only_object(context, target)
-        from . import sockets
+        min_v, max_v = bounds
+        center = (min_v + max_v) * 0.5
+        radius = max((max_v - min_v).length * 0.5, 0.12)
+        if region_3d.view_perspective == "CAMERA":
+            region_3d.view_perspective = "PERSP"
+        region_3d.view_location = center
+        region_3d.view_distance = max(radius * 2.6, 0.35)
+        self.report({"INFO"}, f"Centered 3D view on {metadata.strip_blender_dup_suffix(root.name)}")
+        return {"FINISHED"}
 
-        sockets.sync_socket_list(context, target)
-        self.report({"INFO"}, f"Active item: {metadata.strip_blender_dup_suffix(target.name)}")
+
+class INSPECTEXPORT_OT_open_preferences(bpy.types.Operator):
+    bl_idname = "inspect_export.open_preferences"
+    bl_label = "Extension Preferences"
+    bl_description = "Open Inspect Export preferences (export directory, collection & socket defaults)"
+
+    def execute(self, _context: bpy.types.Context) -> set[str]:
+        from . import ADDON_ID
+
+        if bpy.app.background:
+            self.report({"WARNING"}, "Preferences window requires the Blender GUI")
+            return {"CANCELLED"}
+        bpy.ops.preferences.addon_show(module=ADDON_ID)
         return {"FINISHED"}
 
 
@@ -231,6 +265,14 @@ class INSPECTEXPORT_OT_import_selected(bpy.types.Operator):
     bl_description = "Import the highlighted .glb export from the list"
     bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        state = getattr(context.scene, "inspect_export", None)
+        if state is None or not state.export_files or not (0 <= state.export_file_index < len(state.export_files)):
+            cls.poll_message_set("Refresh and select a .glb file in Export Folder first")
+            return False
+        return True
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         from . import get_preferences
 
@@ -284,9 +326,14 @@ class INSPECTEXPORT_OT_import_file(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+def menu_func_import(self: bpy.types.Menu, _context: bpy.types.Context) -> None:
+    self.layout.operator("inspect_export.import_file", text="Inspect Export (.glb)")
+
+
 CLASSES = (
     INSPECTEXPORT_OT_select_item_root,
-    INSPECTEXPORT_OT_cycle_item,
+    INSPECTEXPORT_OT_focus_viewport,
+    INSPECTEXPORT_OT_open_preferences,
     INSPECTEXPORT_OT_refresh_exports,
     INSPECTEXPORT_OT_import_latest,
     INSPECTEXPORT_OT_import_selected,

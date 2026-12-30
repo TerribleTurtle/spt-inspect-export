@@ -211,6 +211,7 @@ def detach_attachment(
     context.view_layer.update()
 
     if root is not None:
+        inspection.invalidate_ui_cache()
         sync_socket_list(context, root)
 
     return (attachment, f"Detached '{attachment.name}' from '{metadata.format_socket_display_name(parent_socket)}'")
@@ -228,11 +229,21 @@ def _resolve_snap_attachment(
 
     active = context.active_object
     target_root = metadata.resolve_item_root(target_socket)
-    candidates = [
-        obj
-        for obj in context.selected_objects
-        if obj != active and obj != target_socket and obj != target_root
-    ]
+    target_root_selected = target_root is not None and target_root.select_get()
+    candidates: list[bpy.types.Object] = []
+    for obj in context.selected_objects:
+        if obj == active or obj == target_socket or obj == target_root:
+            continue
+        same_weapon = target_root is not None and metadata.resolve_item_root(obj) == target_root
+        if same_weapon:
+            # Skip meshes selected as part of whole-weapon Select Weapon highlight, and never snap unmounted base meshes
+            if target_root_selected:
+                continue
+            resolved_att, _, reason = resolve_detach_target(obj)
+            if resolved_att is None or reason != "":
+                continue
+        candidates.append(obj)
+
     if len(candidates) == 1:
         cand = candidates[0]
         # If the user selected a sub-part inside a mounted attachment, climb to its attachment root
@@ -324,6 +335,7 @@ def snap_attachment_to_socket(
         )
 
     context.view_layer.update()
+    inspection.invalidate_ui_cache()
     if dst_root is not None:
         sync_socket_list(context, dst_root)
 
@@ -352,6 +364,14 @@ class INSPECTEXPORT_OT_select_socket(bpy.types.Operator):
     bl_label = "Select Socket"
     bl_description = "Select the highlighted mod_* socket in the viewport"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        state = getattr(context.scene, "inspect_export", None)
+        if state is None or not state.socket_items:
+            cls.poll_message_set("No sockets listed; click Refresh first")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         state = context.scene.inspect_export
@@ -455,6 +475,14 @@ class INSPECTEXPORT_OT_snap_attachment(bpy.types.Operator):
     bl_label = "Snap to Socket"
     bl_description = "Snap the chosen attachment object cleanly onto the highlighted mod_* socket"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        state = getattr(context.scene, "inspect_export", None)
+        if metadata.resolve_active_item_root(context) is None or state is None or not state.socket_items:
+            cls.poll_message_set("Highlight a target mod_* socket in the list first")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         state = context.scene.inspect_export

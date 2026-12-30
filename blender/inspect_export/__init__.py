@@ -122,12 +122,57 @@ def _set_glass_opacity(_self: bpy.types.PropertyGroup, value: float) -> None:
         lookdev.apply_glass_opacity(root, value, part_only=part)
 
 
+_ACTIVE_ITEM_ENUM_CACHE: list[tuple[str, str, str]] = []
+
+
+def _scene_item_enum_items(_self: bpy.types.PropertyGroup, context: bpy.types.Context | None) -> list[tuple[str, str, str]]:
+    """Dynamic EnumProperty callback listing all imported InspectExport items in the scene."""
+    roots = metadata.list_scene_item_roots(context if context is not None else bpy.context)
+    cleaned_counts: dict[str, int] = {}
+    for r in roots:
+        clean = metadata.strip_blender_dup_suffix(r.name)
+        cleaned_counts[clean] = cleaned_counts.get(clean, 0) + 1
+
+    items: list[tuple[str, str, str]] = []
+    for r in roots:
+        clean = metadata.strip_blender_dup_suffix(r.name)
+        label = r.name if cleaned_counts[clean] > 1 else clean
+        items.append((r.name, label, f"Switch active controls to {r.name}"))
+
+    if not items:
+        items = [("__NONE__", "No Items", "Import an InspectExport .glb first")]
+    _ACTIVE_ITEM_ENUM_CACHE[:] = items
+    return _ACTIVE_ITEM_ENUM_CACHE
+
+
+def _get_active_item_enum(_self: bpy.types.PropertyGroup) -> int:
+    roots = metadata.list_scene_item_roots(bpy.context)
+    active_root = metadata.resolve_active_item_root(bpy.context)
+    if active_root is not None:
+        for idx, root in enumerate(roots):
+            if root == active_root:
+                return idx
+    return 0
+
+
+def _set_active_item_enum(_self: bpy.types.PropertyGroup, value: int) -> None:
+    roots = metadata.list_scene_item_roots(bpy.context)
+    if not (0 <= value < len(roots)):
+        return
+    target = roots[value]
+    metadata.remember_active_item(bpy.context, target)
+    metadata.select_item_hierarchy(bpy.context, target)
+    sockets.sync_socket_list(bpy.context, target)
+
+
 class InspectExportSceneState(bpy.types.PropertyGroup):
     active_item_name: StringProperty(name="Active Item", default="")
-    show_export_list: BoolProperty(
-        name="Export Folder List",
-        description="Expand or collapse the list of exported .glb files",
-        default=False,
+    active_item_selector: EnumProperty(
+        name="Active Item",
+        description="Switch active controls to any imported InspectExport weapon or item",
+        items=_scene_item_enum_items,
+        get=_get_active_item_enum,
+        set=_set_active_item_enum,
     )
     export_files: CollectionProperty(type=InspectExportFileItem)
     export_file_index: IntProperty(name="Export Index", default=0, min=0)
@@ -272,9 +317,16 @@ def register() -> None:
     for cls in _all_classes():
         bpy.utils.register_class(cls)
     bpy.types.Scene.inspect_export = PointerProperty(type=InspectExportSceneState)
+    bpy.types.TOPBAR_MT_file_import.append(importer.menu_func_import)
+    inspection.register_handlers()
 
 
 def unregister() -> None:
+    inspection.unregister_handlers()
+    try:
+        bpy.types.TOPBAR_MT_file_import.remove(importer.menu_func_import)
+    except ValueError:
+        pass
     if hasattr(bpy.types.Scene, "inspect_export"):
         del bpy.types.Scene.inspect_export
     for cls in reversed(_all_classes()):

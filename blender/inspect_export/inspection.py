@@ -1,6 +1,7 @@
 """Non-destructive per-item exploded view and deterministic part visibility toggles."""
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import EnumProperty
 from mathutils import Vector
 
@@ -116,6 +117,61 @@ def find_empty_socket_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
         for sock in metadata.iter_item_sockets(root)
         if sock.type == "EMPTY" and not metadata.is_socket_occupied_live(sock)
     ]
+
+
+_CATEGORY_NAME_CACHE: dict[tuple[str, int, int], dict[str, tuple[str, ...]]] = {}
+
+
+def invalidate_ui_cache() -> None:
+    """Clears lightweight Panel.draw() category name cache after hierarchy/import mutations."""
+    _CATEGORY_NAME_CACHE.clear()
+
+
+@persistent
+def _on_scene_history_change(_scene: object = None, _depsgraph: object = None) -> None:
+    invalidate_ui_cache()
+
+
+def register_handlers() -> None:
+    for handler_list in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
+        if _on_scene_history_change not in handler_list:
+            handler_list.append(_on_scene_history_change)
+
+
+def unregister_handlers() -> None:
+    for handler_list in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
+        if _on_scene_history_change in handler_list:
+            handler_list.remove(_on_scene_history_change)
+    invalidate_ui_cache()
+
+
+def get_cached_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
+    """Fast Panel.draw()-safe lookup of category objects (caches names, never stale RNA pointers)."""
+    cache_key = (root.name, len(bpy.data.objects), len(bpy.data.materials))
+    entry = _CATEGORY_NAME_CACHE.get(cache_key)
+    if entry is None:
+        if len(_CATEGORY_NAME_CACHE) > 16:
+            _CATEGORY_NAME_CACHE.clear()
+        entry = {
+            "BASE_INTERNALS": tuple(o.name for o in find_base_internals(root)),
+            "GLASS": tuple(o.name for o in find_glass_objects(root)),
+            "RETICLES": tuple(o.name for o in find_reticle_objects(root)),
+            "EMPTY_SOCKETS": tuple(o.name for o in find_empty_socket_objects(root)),
+        }
+        _CATEGORY_NAME_CACHE[cache_key] = entry
+
+    names = entry.get(category)
+    if names is None:
+        return get_category_objects(root, category)
+
+    resolved: list[bpy.types.Object] = []
+    for name in names:
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            invalidate_ui_cache()
+            return get_category_objects(root, category)
+        resolved.append(obj)
+    return resolved
 
 
 def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
@@ -344,6 +400,17 @@ class INSPECTEXPORT_OT_reset_explode(bpy.types.Operator):
     bl_description = "Restore all exploded parts to their exact rest transforms and clear snapshots"
     bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            cls.poll_message_set("Import an InspectExport item first")
+            return False
+        if get_item_explode_factor(root) <= EXPLODE_EPS:
+            cls.poll_message_set("Item is already at rest pose")
+            return False
+        return True
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = metadata.resolve_active_item_root(context)
         if root is None:
@@ -403,6 +470,14 @@ class INSPECTEXPORT_OT_show_all_meshes(bpy.types.Operator):
     bl_label = "Show All Meshes"
     bl_description = "Unhide every mesh object on the active InspectExport item"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            cls.poll_message_set("Import an InspectExport item first")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = metadata.resolve_active_item_root(context)

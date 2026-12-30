@@ -762,6 +762,103 @@ def count_parts_sharing_materials(root: bpy.types.Object, part: bpy.types.Object
     return count
 
 
+def has_modified_materials(root: bpy.types.Object | None) -> bool:
+    """True if any material assigned to root currently carries reversible lookdev edits."""
+    if root is None:
+        return False
+    return any(PROP_ORIG_MAT in mat for mat in collect_item_materials(root))
+
+
+_SINGLE_PROP_RESET_MAP: dict[str, tuple[str, str | None, str, bool]] = {
+    "ROUGHNESS": ("Roughness", "weapon_roughness_mult", PROP_ITEM_ROUGHNESS_MULT, False),
+    "SHARPNESS": ("_normal_map", None, PROP_ITEM_DETAIL_SHARPNESS, False),
+    "GLASS_TRANS": ("Transmission Weight", "glass_transmission", PROP_ITEM_GLASS_TRANS, True),
+    "GLASS_OPACITY": ("Alpha", "glass_opacity", PROP_ITEM_GLASS_OPACITY, True),
+}
+
+_ALL_MAT_SLIDER_KEYS = (
+    PROP_ITEM_ROUGHNESS_MULT,
+    PROP_ITEM_DETAIL_SHARPNESS,
+    PROP_ITEM_GLASS_TRANS,
+    PROP_ITEM_GLASS_OPACITY,
+)
+
+
+def _restore_socket_from_snapshot(
+    tree: bpy.types.NodeTree,
+    bsdf: bpy.types.Node,
+    sock_name: str,
+    sock_info: object,
+) -> None:
+    if not isinstance(sock_info, dict):
+        return
+    if sock_name == "_normal_map":
+        nm_node = tree.nodes.get(str(sock_info.get("node", "")))
+        if nm_node is not None and "Strength" in nm_node.inputs:
+            nm_node.inputs["Strength"].default_value = float(sock_info.get("strength", 1.0))
+        return
+    if sock_name not in bsdf.inputs:
+        return
+    bsdf_input = bsdf.inputs[sock_name]
+    for existing_link in list(bsdf_input.links):
+        tree.links.remove(existing_link)
+    bsdf_input.default_value = float(sock_info["default_value"])
+
+    link_info = sock_info.get("link")
+    if isinstance(link_info, dict):
+        from_node = tree.nodes.get(str(link_info["from_node"]))
+        if from_node is not None:
+            from_sock = _resolve_output_socket(
+                from_node,
+                str(link_info.get("from_socket_id", "")),
+                str(link_info["from_socket"]),
+            )
+            if from_sock is not None:
+                tree.links.new(from_sock, bsdf_input)
+
+
+def reset_single_material_property(
+    root: bpy.types.Object | None,
+    prop_id: str,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> int:
+    """Restores one slider property from mat['ie_orig_mat'] without touching unmodified materials."""
+    if root is None:
+        return 0
+    spec = _SINGLE_PROP_RESET_MAP.get(prop_id)
+    if spec is None:
+        raise ValueError(f"Unknown material property id: {prop_id!r}")
+
+    sock_name, helper_role, mat_prop_key, is_glass = spec
+    restored = 0
+    for mat in collect_item_materials(root, part_only=part_only):
+        matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
+        if not matches or PROP_ORIG_MAT not in mat or mat_prop_key not in mat:
+            continue
+
+        raw = mat[PROP_ORIG_MAT]
+        if not isinstance(raw, str):
+            continue
+        snapshot = json.loads(raw)
+        tree = mat.node_tree
+        bsdf = _find_principled_bsdf(mat)
+        if tree is not None and bsdf is not None and isinstance(snapshot, dict):
+            if helper_role is not None:
+                for node in list(tree.nodes):
+                    if node.get(PROP_HELPER_TAG) == helper_role:
+                        tree.nodes.remove(node)
+            if sock_name in snapshot:
+                _restore_socket_from_snapshot(tree, bsdf, sock_name, snapshot[sock_name])
+            restored += 1
+
+        del mat[mat_prop_key]
+        if not any(k in mat for k in _ALL_MAT_SLIDER_KEYS):
+            del mat[PROP_ORIG_MAT]
+
+    return restored
+
+
 def reset_item_materials(root: bpy.types.Object | None) -> int:
     """Deletes all tagged helper nodes and restores exact original socket links & defaults."""
     if root is None:
@@ -785,40 +882,11 @@ def reset_item_materials(root: bpy.types.Object | None) -> int:
                     tree.nodes.remove(node)
 
             for sock_name, sock_info in snapshot.items():
-                if not isinstance(sock_info, dict):
-                    continue
-                if sock_name == "_normal_map":
-                    nm_node = tree.nodes.get(str(sock_info.get("node", "")))
-                    if nm_node is not None and "Strength" in nm_node.inputs:
-                        nm_node.inputs["Strength"].default_value = float(sock_info.get("strength", 1.0))
-                    continue
-                if sock_name not in bsdf.inputs:
-                    continue
-                bsdf_input = bsdf.inputs[sock_name]
-                for existing_link in list(bsdf_input.links):
-                    tree.links.remove(existing_link)
-                bsdf_input.default_value = float(sock_info["default_value"])
-
-                link_info = sock_info.get("link")
-                if isinstance(link_info, dict):
-                    from_node = tree.nodes.get(str(link_info["from_node"]))
-                    if from_node is not None:
-                        from_sock = _resolve_output_socket(
-                            from_node,
-                            str(link_info.get("from_socket_id", "")),
-                            str(link_info["from_socket"]),
-                        )
-                        if from_sock is not None:
-                            tree.links.new(from_sock, bsdf_input)
+                _restore_socket_from_snapshot(tree, bsdf, sock_name, sock_info)
             restored += 1
 
         del mat[PROP_ORIG_MAT]
-        for key in (
-            PROP_ITEM_ROUGHNESS_MULT,
-            PROP_ITEM_DETAIL_SHARPNESS,
-            PROP_ITEM_GLASS_TRANS,
-            PROP_ITEM_GLASS_OPACITY,
-        ):
+        for key in _ALL_MAT_SLIDER_KEYS:
             if key in mat:
                 del mat[key]
 
@@ -840,9 +908,16 @@ class INSPECTEXPORT_OT_setup_studio(bpy.types.Operator):
 
 class INSPECTEXPORT_OT_frame_active_item(bpy.types.Operator):
     bl_idname = "inspect_export.frame_active_item"
-    bl_label = "Frame Active Item"
-    bl_description = "Analytically frame the active InspectExport item in the studio/scene camera"
+    bl_label = "Frame Camera"
+    bl_description = "Analytically position the render camera to frame the active item"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if metadata.resolve_active_item_root(context) is None:
+            cls.poll_message_set("Import an InspectExport weapon or item first")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = metadata.resolve_active_item_root(context)
@@ -867,9 +942,20 @@ class INSPECTEXPORT_OT_frame_active_item(bpy.types.Operator):
 
 class INSPECTEXPORT_OT_reset_materials(bpy.types.Operator):
     bl_idname = "inspect_export.reset_materials"
-    bl_label = "Reset Materials"
+    bl_label = "Reset All Materials"
     bl_description = "Remove helper math nodes and restore exact original material links and values"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            cls.poll_message_set("Import an InspectExport item first")
+            return False
+        if not has_modified_materials(root):
+            cls.poll_message_set("No material tweaks to reset")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = metadata.resolve_active_item_root(context)
@@ -879,6 +965,32 @@ class INSPECTEXPORT_OT_reset_materials(bpy.types.Operator):
 
         count = reset_item_materials(root)
         self.report({"INFO"}, f"Restored {count} material(s)")
+        return {"FINISHED"}
+
+
+class INSPECTEXPORT_OT_reset_material_prop(bpy.types.Operator):
+    bl_idname = "inspect_export.reset_material_prop"
+    bl_label = "Reset Slider"
+    bl_description = "Reset this material slider back to its neutral default"
+    bl_options = {"REGISTER", "UNDO"}
+
+    prop_id: EnumProperty(
+        name="Property",
+        items=(
+            ("ROUGHNESS", "Roughness", "Reset weapon roughness multiplier to 1.0"),
+            ("SHARPNESS", "Detail Sharpness", "Reset normal-map detail sharpness to 1.0"),
+            ("GLASS_TRANS", "Glass Clarity", "Reset glass transmission to default"),
+            ("GLASS_OPACITY", "Glass Opacity", "Reset glass opacity to default"),
+        ),
+        default="ROUGHNESS",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        root = metadata.resolve_active_item_root(context)
+        if root is None:
+            return {"CANCELLED"}
+        part = resolve_material_scope_target(context, root)
+        reset_single_material_property(root, self.prop_id, part_only=part)
         return {"FINISHED"}
 
 
@@ -918,6 +1030,14 @@ class INSPECTEXPORT_OT_set_viewport_shading(bpy.types.Operator):
         default="RENDERED",
     )
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        space = getattr(context, "space_data", None)
+        if space is None or space.type != "VIEW_3D":
+            cls.poll_message_set("Requires an active 3D Viewport")
+            return False
+        return True
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         space = getattr(context, "space_data", None)
         if space is not None and space.type == "VIEW_3D":
@@ -942,7 +1062,7 @@ class INSPECTEXPORT_OT_toggle_camera_view(bpy.types.Operator):
         elif context.scene.camera != cam:
             context.scene.camera = cam
 
-        region_3d = getattr(context, "region_data", None)
+        region_3d = metadata.get_view3d_region_data(context)
         if region_3d is not None:
             region_3d.view_perspective = "PERSP" if region_3d.view_perspective == "CAMERA" else "CAMERA"
         return {"FINISHED"}
@@ -952,6 +1072,16 @@ class INSPECTEXPORT_OT_render_still(bpy.types.Operator):
     bl_idname = "inspect_export.render_still"
     bl_label = "Render Image (F12)"
     bl_description = "Render a crisp still image through the studio camera"
+
+    @classmethod
+    def poll(cls, _context: bpy.types.Context) -> bool:
+        if bpy.app.background:
+            cls.poll_message_set("Interactive Render Image requires the Blender GUI")
+            return False
+        if not bpy.ops.render.render.poll():
+            cls.poll_message_set("Render operator is unavailable in the current context")
+            return False
+        return True
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         if bpy.app.background:
@@ -975,4 +1105,5 @@ CLASSES = (
     INSPECTEXPORT_OT_toggle_camera_view,
     INSPECTEXPORT_OT_render_still,
     INSPECTEXPORT_OT_reset_materials,
+    INSPECTEXPORT_OT_reset_material_prop,
 )

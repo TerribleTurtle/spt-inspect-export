@@ -461,6 +461,10 @@ def test_wave_2_3_visibility_toggles(g3_glb: Path) -> None:
     vis, _ = inspection.set_category_visibility(g3_root, "EMPTY_SOCKETS", action="HIDE")
     assert vis is False and all(o.hide_viewport for o in empty_socks)
 
+    # Verify cached category lookup matches uncached results exactly
+    for cat_id in ("BASE_INTERNALS", "GLASS", "RETICLES", "EMPTY_SOCKETS"):
+        assert inspection.get_cached_category_objects(g3_root, cat_id) == inspection.get_category_objects(g3_root, cat_id)
+
     # Show all meshes restores mesh visibility cleanly
     inspection.show_all_meshes(g3_root)
     assert bolt_carrier.hide_viewport is False
@@ -509,15 +513,38 @@ def test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb: Path) -> Non
     res_cam_detach = bpy.ops.inspect_export.detach_attachment()
     assert "FINISHED" in res_cam_detach, "Detach while camera is active must fall back to highlighted socket"
 
-    # Headless viewport/render operators must never crash outside GUI 3D View
-    assert "CANCELLED" in bpy.ops.inspect_export.set_viewport_shading(mode="RENDERED")
+    # Headless viewport/render operators must disable cleanly via poll() outside GUI 3D View
+    assert not bpy.ops.inspect_export.set_viewport_shading.poll()
+    assert not bpy.ops.inspect_export.focus_viewport.poll()
+    assert not bpy.ops.inspect_export.render_still.poll()
     assert "FINISHED" in bpy.ops.inspect_export.toggle_camera_view()
-    assert "CANCELLED" in bpy.ops.inspect_export.render_still()
 
+    # Select Weapon highlights root (active) + visible meshes (never crashing on H-hidden meshes)
+    mag_obj = next(o for o in metadata.iter_subtree(g3_root) if metadata.strip_blender_dup_suffix(o.name) == "mod_magazine")
+    mag_obj.hide_set(True)
     res_select = bpy.ops.inspect_export.select_item_root()
     assert "FINISHED" in res_select
     assert bpy.context.view_layer.objects.active == g3_root
-    assert "FINISHED" in bpy.ops.inspect_export.cycle_item()
+    assert len(bpy.context.selected_objects) >= 2
+    assert mag_obj not in bpy.context.selected_objects, "H-hidden mesh must be skipped cleanly"
+    mag_obj.hide_set(False)
+
+    # Whole-weapon selection must never allow snapping a weapon's own mesh into its own socket
+    g3_empty_sock = next(s for s in metadata.iter_item_sockets(g3_root) if s.type == "EMPTY" and not metadata.is_socket_occupied_live(s))
+    att_cand, _ = sockets._resolve_snap_attachment(bpy.context, g3_empty_sock)
+    assert att_cand is None, f"Whole-weapon selection must not yield self-mesh snap candidate: {att_cand}"
+
+    # active_item_selector always stays synced with active weapon when 2 items exist
+    g3_dup = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    assert bpy.context.scene.inspect_export.active_item_selector == g3_dup.name
+    bpy.context.scene.inspect_export.active_item_selector = g3_root.name
+    assert bpy.context.view_layer.objects.active == g3_root
+    assert bpy.context.scene.inspect_export.active_item_selector == g3_root.name
+
+    # Panel poll() hides item-only panels on an empty scene and enables them once imported
+    assert inspect_export.ui.VIEW3D_PT_inspect_export_inspect.poll(bpy.context) is True
+    assert not bpy.ops.inspect_export.reset_explode.poll(), "reset_explode must disable at rest pose"
+    assert not bpy.ops.inspect_export.reset_materials.poll(), "reset_materials must disable when unmodified"
 
     # Verify 4K Cycles and 1080p EEVEE render presets
     summary_4k = lookdev.apply_render_preset(bpy.context, "SHOWCASE_4K")
@@ -594,8 +621,14 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
         dzw_bsdf.inputs["Alpha"].links[0].from_socket.identifier,
     )
 
-    # Apply tweaks via active-item UI properties (twice to verify helper node reuse, not duplication)
+    # Clicking per-slider reset on an UNMODIFIED material must be a strict no-op (never dirties PROP_ORIG_MAT)
     bpy.context.view_layer.objects.active = g3_root
+    assert not bpy.ops.inspect_export.reset_materials.poll()
+    bpy.ops.inspect_export.reset_material_prop(prop_id="ROUGHNESS")
+    bpy.ops.inspect_export.reset_material_prop(prop_id="GLASS_OPACITY")
+    assert not bpy.ops.inspect_export.reset_materials.poll(), "Resetting untouched slider must not dirty materials"
+
+    # Apply tweaks via active-item UI properties (twice to verify helper node reuse, not duplication)
     bpy.context.scene.inspect_export.material_target_scope = "ITEM"
     weapon_nm = weapon_bsdf.inputs["Normal"].links[0].from_node
     orig_nm_strength = float(weapon_nm.inputs["Strength"].default_value)
@@ -622,6 +655,24 @@ def test_wave_2_4_reversible_material_helpers(g3_glb: Path) -> None:
     assert len(dzw_helpers) == 1
     assert dzw_bsdf.inputs["Alpha"].links[0].from_node == dzw_helpers[0]
     assert abs(float(dzw_helpers[0].inputs[1].default_value) - 0.4) < 1e-6
+
+    # Verify per-slider reset restores ONLY that property from snapshot and cleans helper node + PROP_ORIG_MAT when empty
+    assert bpy.ops.inspect_export.reset_materials.poll() is True
+    res_reset_one = bpy.ops.inspect_export.reset_material_prop(prop_id="SHARPNESS")
+    assert "FINISHED" in res_reset_one
+    assert abs(float(weapon_nm.inputs["Strength"].default_value) - orig_nm_strength) < 1e-6
+    assert lookdev.PROP_ORIG_MAT in weapon_mat, "weapon_mat still has modified ROUGHNESS"
+
+    bpy.ops.inspect_export.reset_material_prop(prop_id="ROUGHNESS")
+    assert lookdev.PROP_ORIG_MAT not in weapon_mat, "Resetting last tweaked weapon property must remove PROP_ORIG_MAT"
+    assert not any(lookdev.PROP_HELPER_TAG in n for n in weapon_mat.node_tree.nodes)
+    assert (
+        weapon_bsdf.inputs["Roughness"].links[0].from_node.name,
+        weapon_bsdf.inputs["Roughness"].links[0].from_socket.identifier,
+    ) == orig_weapon_rough_from
+
+    # Re-apply roughness briefly so full reset_item_materials below tests restoring all 3 materials together
+    bpy.context.scene.inspect_export.weapon_roughness_mult = 0.8
 
     # Reset Materials must delete all helper nodes and restore exact original links & defaults
     restored = lookdev.reset_item_materials(g3_root)

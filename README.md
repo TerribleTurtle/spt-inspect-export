@@ -30,7 +30,7 @@ Client-side SPT 5.0 BepInEx mod and companion Blender 4.2+/5.3+ Extension for ex
 ### Companion Blender Extension (`4.2+` / `5.3+`)
 1. Download or build `dist/inspect_export-0.1.0.zip`.
 2. In Blender, open **Edit -> Preferences -> Get Extensions -> Install from Disk...** and select `inspect_export-0.1.0.zip`.
-3. Open the 3D Viewport sidebar (`N`), switch to the **Inspect Export** tab, and click **Import Latest**.
+3. Open the 3D Viewport sidebar (`N`), switch to the **Inspect Export** tab, and click **Import Latest** (or use **File -> Import -> Inspect Export (.glb)**).
 
 ### Configuration (`F12` Configuration Manager)
 
