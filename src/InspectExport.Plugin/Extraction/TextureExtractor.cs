@@ -168,44 +168,29 @@ internal sealed class TextureExtractor(ManualLogSource logger)
         else
         {
             Texture? specTex = GetTextureSafe(mat, "_SpecMap") ?? GetTextureSafe(mat, "_SpecGlossMap");
-            Texture? glossTex = GetTextureSafe(mat, "_GlossMap");
-
-            // EFT Bumped Specular SMap stores glossiness in _SpecMap (*_gloss) or _MainTex.a.
-            if (glossTex == null && specTex != null && (specTex.name ?? string.Empty).Contains("gloss", StringComparison.OrdinalIgnoreCase))
-            {
-                glossTex = specTex;
-            }
+            Texture? glossTex = GetTextureSafe(mat, "_GlossMap") ?? specTex;
 
             bool packedSpecular = false;
-            if (mainImg is not null || specTex != null || glossTex != null)
+            if (mainImg is not null || glossTex != null)
             {
-                int refW = mainImg?.Width ?? specTex?.width ?? glossTex!.width;
-                int refH = mainImg?.Height ?? specTex?.height ?? glossTex!.height;
-                RgbaImage? specImg = specTex != null ? ReadTexture(specTex, refW, refH) : null;
-                RgbaImage? glossImg = glossTex != null
-                    ? (ReferenceEquals(glossTex, specTex) ? specImg : ReadTexture(glossTex, refW, refH))
-                    : null;
+                int refW = mainImg?.Width ?? glossTex!.width;
+                int refH = mainImg?.Height ?? glossTex!.height;
+                RgbaImage? glossImg = glossTex != null ? ReadTexture(glossTex, refW, refH) : null;
 
-                if (mainImg is not null || specImg is not null || glossImg is not null)
+                if (mainImg is not null || glossImg is not null)
                 {
                     float glossiness = ResolveEftGlossiness(mat);
-                    float specularIntensity = TryGetFloat(mat, "_Specularness", out float specIntVal)
-                        ? Math.Clamp(specIntVal, 0f, 1f)
-                        : 0.5f;
-                    SysVector3 specColor = new(0.5f, 0.5f, 0.5f);
-                    if (mat.HasProperty("_SpecColor"))
-                    {
-                        Color sc = mat.GetColor("_SpecColor");
-                        specColor = new SysVector3(sc.r, sc.g, sc.b);
-                    }
 
+                    // EFT legacy Blinn-Phong specular shaders (e.g. Bumped Specular SMap) author
+                    // gloss/specular intensity rather than a PBR metalness mask; keep metallic dielectric (0)
+                    // so polymer, rubber, and parkerized finishes do not reflect HDRIs like bare metal.
                     byte[] packed = TextureChannelPacker.PackFromEftSpecular(
                         mainImg,
-                        specImg,
-                        glossImg,
-                        glossiness,
-                        specularIntensity,
-                        specColor,
+                        specMap: null,
+                        glossMap: glossImg,
+                        glossiness: glossiness,
+                        specularIntensity: 0f,
+                        specColor: SysVector3.Zero,
                         flipVertical: true);
                     metallicRoughnessPng = TextureChannelPacker.EncodePngRgba8(packed, refW, refH);
                     packedSpecular = true;
