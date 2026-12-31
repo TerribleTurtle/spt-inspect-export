@@ -230,7 +230,10 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
         Vector3 anchorPos = _anchorSibling.localPosition;
         float anchorWidth = ResolveWidth(_anchorSibling);
         float selfWidth = ResolveWidth(selfRect);
-        float minSiblingLeftEdge = ComputeMinRightClusterLeftEdge(selfRect, _container, _anchorSibling);
+        bool isHorizontalLayout = _container.GetComponent<HorizontalLayoutGroup>() != null;
+        float minSiblingLeftEdge = isHorizontalLayout
+            ? 0f
+            : ComputeMinRightClusterLeftEdge(selfRect, _container, _anchorSibling);
         if (childCount != _lastChildCount ||
             float.IsNaN(_lastAnchorX) ||
             Mathf.Abs(anchorPos.x - _lastAnchorX) > 0.5f ||

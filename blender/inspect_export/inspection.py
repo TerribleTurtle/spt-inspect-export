@@ -40,8 +40,10 @@ _FALLBACK_AXES = (
 
 
 def is_glass_shader(shader_name: str) -> bool:
+    if is_reticle_shader(shader_name):
+        return False
     lower = shader_name.lower()
-    return ("glass" in lower) or ("depthzwrite" in lower) or ("backlens" in lower)
+    return ("glass" in lower) or ("depthzwrite" in lower) or ("lens" in lower)
 
 
 def is_reticle_shader(shader_name: str) -> bool:
@@ -254,41 +256,65 @@ def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.type
     raise ValueError(f"Unknown visibility category: {category!r}")
 
 
+def is_object_hidden(obj: bpy.types.Object, view_layer: bpy.types.ViewLayer | None = None) -> bool:
+    """True when obj is hidden either globally (hide_viewport) or via Blender's H-key ViewLayer state."""
+    if obj.hide_viewport:
+        return True
+    vl = view_layer if view_layer is not None else getattr(bpy.context, "view_layer", None)
+    if vl is not None and obj.name in vl.objects and obj.hide_get(view_layer=vl):
+        return True
+    return False
+
+
+def _set_object_visibility(
+    obj: bpy.types.Object,
+    visible: bool,
+    view_layer: bpy.types.ViewLayer | None = None,
+) -> None:
+    obj.hide_viewport = not visible
+    obj.hide_render = not visible
+    vl = view_layer if view_layer is not None else getattr(bpy.context, "view_layer", None)
+    if vl is not None and obj.name in vl.objects:
+        obj.hide_set(not visible, view_layer=vl)
+
+
 def set_category_visibility(
     root: bpy.types.Object,
     category: str,
     action: str = "TOGGLE",
+    view_layer: bpy.types.ViewLayer | None = None,
 ) -> tuple[bool, int]:
     """Shows, hides, or toggles a deterministic part visibility category.
 
+    Handles both hide_viewport and Blender's H-key ViewLayer hide_set state safely.
     Returns (new_visible_state, affected_count).
     """
     objs = get_category_objects(root, category)
     if not objs:
         return (True, 0)
 
+    vl = view_layer if view_layer is not None else getattr(bpy.context, "view_layer", None)
     if action == "SHOW":
         target_visible = True
     elif action == "HIDE":
         target_visible = False
     else:
-        any_hidden = any(obj.hide_viewport for obj in objs)
+        any_hidden = any(is_object_hidden(obj, vl) for obj in objs)
         target_visible = any_hidden
 
     for obj in objs:
-        obj.hide_viewport = not target_visible
-        obj.hide_render = not target_visible
+        _set_object_visibility(obj, target_visible, vl)
 
     return (target_visible, len(objs))
 
 
-def show_all_meshes(root: bpy.types.Object) -> int:
-    """Restores viewport and render visibility on all MESH objects under root."""
+def show_all_meshes(root: bpy.types.Object, view_layer: bpy.types.ViewLayer | None = None) -> int:
+    """Restores viewport, ViewLayer (H-key), and render visibility on all MESH objects under root."""
+    vl = view_layer if view_layer is not None else getattr(bpy.context, "view_layer", None)
     count = 0
     for obj in metadata.iter_subtree(root):
         if obj.type == "MESH":
-            obj.hide_viewport = False
-            obj.hide_render = False
+            _set_object_visibility(obj, True, vl)
             count += 1
     return count
 
@@ -325,12 +351,12 @@ def _collect_explodable_targets(root: bpy.types.Object) -> list[bpy.types.Object
         _add(internal_obj)
 
     for sock in metadata.iter_item_sockets(root):
-        occupants = metadata.get_socket_direct_occupants(sock)
-        if occupants:
-            for occ in occupants:
-                _add(occ)
-        elif sock.type == "MESH":
+        if sock.type == "MESH":
             _add(sock)
+            continue
+        occupants = metadata.get_socket_direct_occupants(sock)
+        for occ in occupants:
+            _add(occ)
 
     return targets
 
@@ -522,7 +548,7 @@ class INSPECTEXPORT_OT_toggle_visibility(bpy.types.Operator):
             return {"CANCELLED"}
 
         metadata.remember_active_item(context, root)
-        visible, count = set_category_visibility(root, self.category, action=self.action)
+        visible, count = set_category_visibility(root, self.category, action=self.action, view_layer=context.view_layer)
         if count == 0:
             self.report({"INFO"}, f"No matching objects for {self.category.replace('_', ' ').title()}")
             return {"FINISHED"}
@@ -552,7 +578,7 @@ class INSPECTEXPORT_OT_show_all_meshes(bpy.types.Operator):
             self.report({"WARNING"}, "Select an InspectExport item first")
             return {"CANCELLED"}
 
-        count = show_all_meshes(root)
+        count = show_all_meshes(root, view_layer=context.view_layer)
         self.report({"INFO"}, f"Unhid {count} mesh object(s)")
         return {"FINISHED"}
 

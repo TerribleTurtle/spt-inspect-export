@@ -152,15 +152,33 @@ def resolve_item_root(obj: bpy.types.Object | None) -> bpy.types.Object | None:
     return best_root if best_root is not None else highest_with_extras
 
 
+def _is_top_level_scene_item_root(obj: bpy.types.Object) -> bool:
+    """True when obj is an item root with no item-root or mod_* socket ancestors.
+
+    Allows parenting a weapon root to non-item helpers (e.g., turntable or rig Empties)
+    while excluding items snapped inside another item's mod_* socket.
+    """
+    if not is_item_root_candidate(obj):
+        return False
+
+    visited: set[int] = {obj.as_pointer()}
+    cur = obj.parent
+    while cur is not None:
+        ptr = cur.as_pointer()
+        if ptr in visited:
+            break
+        visited.add(ptr)
+        if is_item_root_candidate(cur) or is_mod_socket(cur):
+            return False
+        cur = cur.parent
+    return True
+
+
 def list_scene_item_roots(context: bpy.types.Context | None) -> list[bpy.types.Object]:
     """Returns all top-level InspectExport item roots in the active scene, sorted by name."""
     if context is None or getattr(context, "scene", None) is None:
         return []
-    roots = [
-        obj
-        for obj in context.scene.objects
-        if obj.parent is None and is_item_root_candidate(obj)
-    ]
+    roots = [obj for obj in context.scene.objects if _is_top_level_scene_item_root(obj)]
     roots.sort(key=lambda o: o.name)
     return roots
 

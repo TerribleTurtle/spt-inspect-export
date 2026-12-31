@@ -125,11 +125,6 @@ internal sealed class BundleIndex
         for (int i = 0; i < snapshot.FallbackCandidates.Count; i++)
         {
             BundleCandidate c = snapshot.FallbackCandidates[i];
-            if (UnityBundleMeshReader.IsNonItemFallbackBundle(c.Key))
-            {
-                continue;
-            }
-
             string? resolved = ResolveBundleDiskPath(c, snapshot.StreamingRoot);
             if (resolved is not null && seenPaths.Add(resolved))
             {
@@ -281,11 +276,12 @@ internal sealed class BundleIndex
             }
         }
 
-        string fileName = (modBundle.FileName ?? key).Replace('/', Path.DirectorySeparatorChar);
+        string fileName = (modBundle.FileName ?? key).TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar);
         string cachePath = Path.Combine(sptRuntimeRoot, "user", "cache", "bundles", modBundle.Crc.ToString("X8"), fileName);
-        string? modPath = string.IsNullOrWhiteSpace(modBundle.ModPath)
+        string trimmedModPath = (modBundle.ModPath ?? string.Empty).TrimStart('/', '\\');
+        string? modPath = string.IsNullOrWhiteSpace(trimmedModPath)
             ? null
-            : Path.Combine(sptRuntimeRoot, modBundle.ModPath.Replace('/', Path.DirectorySeparatorChar), "bundles", fileName);
+            : Path.Combine(sptRuntimeRoot, trimmedModPath.Replace('/', Path.DirectorySeparatorChar), "bundles", fileName);
         return (cachePath, modPath);
     }
 

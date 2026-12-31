@@ -198,8 +198,6 @@ public static class ExportSnapshotPipeline
         }
 
         return shaderName.Contains("Glass", StringComparison.OrdinalIgnoreCase)
-            || shaderName.Contains("BackLens", StringComparison.OrdinalIgnoreCase)
-            || shaderName.Contains("ScopeLens", StringComparison.OrdinalIgnoreCase)
             || shaderName.Contains("Lens", StringComparison.OrdinalIgnoreCase);
     }
 

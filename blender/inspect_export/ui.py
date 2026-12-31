@@ -164,7 +164,7 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
         )
         for cat_id, label in categories:
             objs = inspection.get_cached_category_objects(active_root, cat_id)
-            hidden = bool(objs) and all(obj.hide_viewport for obj in objs)
+            hidden = bool(objs) and all(inspection.is_object_hidden(obj, context.view_layer) for obj in objs)
             icon = "HIDE_ON" if hidden else "HIDE_OFF"
             op = grid.operator(
                 "inspect_export.toggle_visibility",
@@ -240,9 +240,10 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
             r_row.prop(state, "weapon_roughness_mult", text="Roughness", slider=True)
             r_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "ROUGHNESS"
 
-            s_row = sliders.row(align=True)
-            s_row.prop(state, "detail_sharpness", text="Sharpness", slider=True)
-            s_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "SHARPNESS"
+            if any(lookdev.has_normal_map_node(m) for m in weapon_mats):
+                s_row = sliders.row(align=True)
+                s_row.prop(state, "detail_sharpness", text="Sharpness", slider=True)
+                s_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "SHARPNESS"
 
         if glass_mats:
             mat_box.separator()

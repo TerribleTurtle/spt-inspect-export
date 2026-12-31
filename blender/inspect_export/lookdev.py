@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Callable
 
 import bpy
 from bpy.props import EnumProperty
@@ -60,6 +61,14 @@ def _find_normal_map_node(mat: bpy.types.Material) -> bpy.types.Node | None:
     if nm.type == "NORMAL_MAP" and "Strength" in nm.inputs:
         return nm
     return None
+
+
+def has_principled_bsdf(mat: bpy.types.Material) -> bool:
+    return _find_principled_bsdf(mat) is not None
+
+
+def has_normal_map_node(mat: bpy.types.Material) -> bool:
+    return _find_normal_map_node(mat) is not None
 
 
 def _get_or_create_studio_collection(context: bpy.types.Context) -> bpy.types.Collection:
@@ -165,6 +174,23 @@ def _build_cyclorama_mesh(mesh: bpy.types.Mesh) -> None:
         poly.use_smooth = True
 
 
+def _sync_backdrop_transform(
+    backdrop: bpy.types.Object,
+    center: Vector,
+    floor_z: float,
+    radius: float,
+) -> None:
+    # Rotate local +Y curved riser to sit squarely behind the subject along camera forward XY
+    look_x = -STUDIO_VIEW_DIR.x
+    look_y = -STUDIO_VIEW_DIR.y
+    backdrop_yaw = math.atan2(-look_x, look_y)
+
+    scale = max(radius * 4.5, 1.5)
+    backdrop.location = Vector((center.x, center.y, floor_z - 0.002))
+    backdrop.rotation_euler = (0.0, 0.0, backdrop_yaw)
+    backdrop.scale = Vector((scale, scale, scale))
+
+
 def _upsert_backdrop(
     studio_col: bpy.types.Collection,
     center: Vector,
@@ -186,15 +212,7 @@ def _upsert_backdrop(
     else:
         obj.data.materials.append(mat)
 
-    # Rotate local +Y curved riser to sit squarely behind the subject along camera forward XY
-    look_x = -STUDIO_VIEW_DIR.x
-    look_y = -STUDIO_VIEW_DIR.y
-    backdrop_yaw = math.atan2(-look_x, look_y)
-
-    scale = max(radius * 4.5, 1.5)
-    obj.location = Vector((center.x, center.y, floor_z - 0.002))
-    obj.rotation_euler = (0.0, 0.0, backdrop_yaw)
-    obj.scale = Vector((scale, scale, scale))
+    _sync_backdrop_transform(obj, center=center, floor_z=floor_z, radius=radius)
     obj.hide_select = True
     importer.move_objects_to_collection([obj], studio_col)
     return obj
@@ -373,8 +391,18 @@ def setup_studio(context: bpy.types.Context, root: bpy.types.Object | None = Non
     return studio_col
 
 
+def _refresh_cycles_devices(cp: object) -> None:
+    if hasattr(cp, "refresh_devices"):
+        cp.refresh_devices()
+    elif hasattr(cp, "get_devices"):
+        cp.get_devices()
+
+
 def _configure_cycles_gpu_if_available(context: bpy.types.Context) -> str:
-    """Enables the fastest available Cycles GPU backend, returning the chosen backend or 'CPU'."""
+    """Enables the fastest available Cycles GPU backend only when none is configured yet.
+
+    Respects existing user compute_device_type and per-device toggles without overwriting them.
+    """
     prefs_root = getattr(context, "preferences", None)
     cycles_addon = prefs_root.addons.get("cycles") if prefs_root is not None else None
     if cycles_addon is None or cycles_addon.preferences is None:
@@ -383,19 +411,16 @@ def _configure_cycles_gpu_if_available(context: bpy.types.Context) -> str:
     cp = cycles_addon.preferences
     current_type = str(getattr(cp, "compute_device_type", "NONE"))
     if current_type != "NONE":
-        cp.get_devices()
-        gpu_devs = [d for d in cp.devices if d.type == current_type]
-        if gpu_devs:
-            for dev in cp.devices:
-                dev.use = dev.type == current_type
-            return current_type
+        _refresh_cycles_devices(cp)
+        enabled_devs = [d for d in cp.devices if d.type == current_type and getattr(d, "use", False)]
+        return current_type if enabled_devs else "CPU"
 
     for backend in ("OPTIX", "CUDA", "METAL", "HIP", "ONEAPI"):
         try:
             cp.compute_device_type = backend
         except TypeError:
             continue
-        cp.get_devices()
+        _refresh_cycles_devices(cp)
         gpu_devs = [d for d in cp.devices if d.type == backend]
         if gpu_devs:
             for dev in cp.devices:
@@ -451,6 +476,10 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
         scene.render.resolution_x = 1920
         scene.render.resolution_y = 1080
         scene.render.resolution_percentage = 100
+        eevee = getattr(scene, "eevee", None)
+        if eevee is not None and hasattr(eevee, "use_raytracing"):
+            eevee.use_raytracing = True
+        importer.configure_eevee_glass_materials(list(scene.objects))
         _apply_agx_look(scene, "AgX - Medium High Contrast")
         return "1080p EEVEE Fast Preview (AgX)"
 
@@ -862,17 +891,33 @@ def get_scope_material_slider(
     *,
     is_glass: bool,
     part_only: bpy.types.Object | None = None,
+    predicate: Callable[[bpy.types.Material], bool] | None = None,
+    bsdf_socket_name: str | None = None,
 ) -> float:
-    """Reads live slider value directly from the first matching material in scope so PART/ITEM never desync."""
+    """Reads live slider value directly from the first matching material in scope so PART/ITEM never desync.
+
+    When predicate is supplied, skips materials that the corresponding setter would skip (e.g. normal-map-less
+    materials for Detail Sharpness). When bsdf_socket_name is supplied and no slider property is stored yet,
+    returns 1.0 for linked sockets (multiplier baseline) or the live BSDF socket default instead of a hardcoded default.
+    """
     for mat in collect_item_materials(root, part_only=part_only):
         matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
         if not matches:
+            continue
+        if predicate is not None and not predicate(mat):
             continue
         if prop_key in mat:
             try:
                 return float(mat[prop_key])
             except (TypeError, ValueError):
                 return default
+        if bsdf_socket_name is not None:
+            bsdf = _find_principled_bsdf(mat)
+            if bsdf is not None and bsdf_socket_name in bsdf.inputs:
+                sock = bsdf.inputs[bsdf_socket_name]
+                if sock.is_linked:
+                    return 1.0
+                return max(0.0, min(1.0, float(sock.default_value)))
         return default
     return default
 
@@ -1063,6 +1108,16 @@ class INSPECTEXPORT_OT_frame_active_item(bpy.types.Operator):
         if not frame_active_item(context, root, camera=cam):
             self.report({"WARNING"}, "Active item has no mesh geometry to frame")
             return {"CANCELLED"}
+
+        backdrop = _find_studio_object("backdrop")
+        if backdrop is not None:
+            bounds = metadata.compute_subtree_world_aabb(root)
+            if bounds is not None:
+                min_v, max_v = bounds
+                center = (min_v + max_v) * 0.5
+                radius = max((max_v - min_v).length * 0.5, 0.25)
+                _sync_backdrop_transform(backdrop, center=center, floor_z=min_v.z, radius=radius)
+                context.view_layer.update()
 
         self.report({"INFO"}, f"Framed {metadata.strip_blender_dup_suffix(root.name)}")
         return {"FINISHED"}

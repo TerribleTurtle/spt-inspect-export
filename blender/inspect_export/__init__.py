@@ -51,6 +51,7 @@ def _get_weapon_roughness(_self: bpy.types.PropertyGroup) -> float:
         lookdev.DEFAULT_ROUGHNESS_MULT,
         is_glass=False,
         part_only=part,
+        predicate=lookdev.has_principled_bsdf,
     )
 
 
@@ -71,6 +72,7 @@ def _get_detail_sharpness(_self: bpy.types.PropertyGroup) -> float:
         lookdev.DEFAULT_DETAIL_SHARPNESS,
         is_glass=False,
         part_only=part,
+        predicate=lookdev.has_normal_map_node,
     )
 
 
@@ -91,6 +93,8 @@ def _get_glass_transmission(_self: bpy.types.PropertyGroup) -> float:
         lookdev.DEFAULT_GLASS_TRANS,
         is_glass=True,
         part_only=part,
+        predicate=lookdev.has_principled_bsdf,
+        bsdf_socket_name="Transmission Weight",
     )
 
 
@@ -111,6 +115,8 @@ def _get_glass_opacity(_self: bpy.types.PropertyGroup) -> float:
         lookdev.DEFAULT_GLASS_OPACITY,
         is_glass=True,
         part_only=part,
+        predicate=lookdev.has_principled_bsdf,
+        bsdf_socket_name="Alpha",
     )
 
 

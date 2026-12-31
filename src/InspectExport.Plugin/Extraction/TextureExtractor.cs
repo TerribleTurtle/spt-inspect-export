@@ -115,8 +115,8 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
             }
         }
 
-        bool isGlassOrOptic = IsGlassOrOpticLensShader(shaderName);
-        bool isReticle = !isGlassOrOptic && IsReticleShader(shaderName);
+        bool isReticle = IsReticleShader(shaderName);
+        bool isGlassOrOptic = !isReticle && IsGlassOrOpticLensShader(shaderName);
         bool isDepthZwrite = IsDepthZwriteShader(shaderName);
         bool isUnlit = !isGlassOrOptic && !isReticle && ExportSnapshotPipeline.IsUnlitShader(shaderName);
 
@@ -205,7 +205,7 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
             ? MathF.Max(opVal, 0f)
             : 1f;
 
-        Texture? bumpTex = GetTextureSafe(mat, "_BumpMap");
+        Texture? bumpTex = !isUnlit ? GetTextureSafe(mat, "_BumpMap") : null;
         CapturedTextureRef? bumpRef = bumpTex != null ? ReadTextureRef(bumpTex, bumpTex.width, bumpTex.height) : null;
         float normalScale = ResolveNormalScale(mat);
 
