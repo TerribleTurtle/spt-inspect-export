@@ -157,11 +157,20 @@ public static class SceneHierarchyNormalizer
             shiftedChildren = list;
         }
 
+        Vector3 gltfShift = CoordTransform.MirrorPosition(-center);
+        float[] originOffset = [gltfShift.X, gltfShift.Y, gltfShift.Z];
+        InspectExportNodeExtras updatedRootExtras = scene.RootExtras with { OriginOffset = originOffset };
+        InspectExportNodeExtras? updatedNodeExtras = root.Extras is not null
+            ? root.Extras with { OriginOffset = originOffset }
+            : null;
+
         return scene with
         {
+            RootExtras = updatedRootExtras,
             RootNode = root with
             {
                 Mesh = shiftedRootMesh,
+                Extras = updatedNodeExtras,
                 Children = shiftedChildren,
             },
         };

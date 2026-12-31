@@ -585,6 +585,174 @@ public sealed class ExportSnapshotPipelineTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void CompileToGlb_OpticGlassReticleDepthZwriteAndNonModSlots_FollowPhysicalContracts()
+    {
+        // Shader classification regression for CW FX/BackLens, ScopeLens, and Unlit/*
+        Assert.True(ExportSnapshotPipeline.IsGlassOrOpticLensShader("CW FX/BackLens"));
+        Assert.True(ExportSnapshotPipeline.IsGlassOrOpticLensShader("Custom/ScopeLens"));
+        Assert.True(ExportSnapshotPipeline.IsGlassOrOpticLensShader("EFT/OpticGlass"));
+        Assert.False(ExportSnapshotPipeline.IsGlassOrOpticLensShader("p0/Reflective/Bumped Specular SMap"));
+        Assert.True(ExportSnapshotPipeline.IsUnlitShader("Unlit/Texture"));
+        Assert.True(ExportSnapshotPipeline.IsUnlitShader("Universal Render Pipeline/Unlit"));
+
+        // Reticle _MarkTex with uniformly opaque alpha=255 (RGB silhouette on black background):
+        // pixel (0,0) is black (0,0,0,255) -> alpha must become 0; pixel (1,0) is red (255,0,0,255) -> alpha must stay 255
+        var reticleOpaqueAlphaPixels = new byte[]
+        {
+            0, 0, 0, 255,       255, 0, 0, 255,
+            0, 0, 0, 255,       255, 0, 0, 255,
+        };
+        var reticleMarkTex = new CapturedTextureRef(501, new RgbaImage(2, 2, reticleOpaqueAlphaPixels));
+        var magTex = new CapturedTextureRef(502, MakeSolidRgba(2, 2, 80, 80, 80, 255));
+        var smapMainWithGlossAlpha = new CapturedTextureRef(503, MakeSolidRgba(2, 2, 120, 120, 120, 40));
+
+        var materials = new List<CapturedMaterialSnapshot>
+        {
+            // 0: Physical glass lens (Opaque + Alpha 1.0 + Transmission 0.92 + IOR 1.52)
+            new(
+                Name: "back_lens_glass",
+                AlphaMode: MaterialAlphaMode.Opaque,
+                BaseColorFactor: new Vector4(0.9f, 0.95f, 1f, 0.15f),
+                IsGlassOrOptic: true),
+            // 1: Reticle (Blend, NO Transmission/IOR, BaseColor alpha from _MarkTex luma, EmissiveStrength >= 1.5)
+            new(
+                Name: "scope_reticle",
+                AlphaMode: MaterialAlphaMode.Blend,
+                BaseColorFactor: new Vector4(1f, 0.1f, 0.1f, 1f),
+                IsReticle: true,
+                HasReticleMarkTexture: true,
+                EmissiveFactor: Vector3.Zero,
+                EmissiveTexture: reticleMarkTex),
+            // 2: Windowed magazine (DepthZwriteDithered: NO uniform transmissionFactor)
+            new(
+                Name: "pmag_window",
+                AlphaMode: MaterialAlphaMode.Blend,
+                IsDepthZwrite: true,
+                OpacityScale: 0.8f,
+                MainTexture: magTex),
+            // 3: SMap Mask material with missing _SpecMap: must NOT leak _MainTex.a (40) into transparency
+            new(
+                Name: "smap_missing_spec",
+                AlphaMode: MaterialAlphaMode.Mask,
+                IsEftSMap: true,
+                NormalScale: 0f,
+                MainTexture: smapMainWithGlossAlpha),
+        };
+
+        var rootExtras = new InspectExportNodeExtras("tpl_armor", "id_armor", "root", "root", true, "None", ["Front_plate", "patron_in_weapon"]);
+        var quad0 = CreateQuad(0);
+        var quad1 = CreateQuad(1);
+        var quad2 = CreateQuad(2);
+        var quad3 = CreateQuad(3);
+
+        var frontPlateSocket = new CapturedNodeSnapshot(
+            "Front_plate",
+            new LocalTransform(new Vector3(0f, 0.1f, 0.05f), Quaternion.Identity, Vector3.One),
+            IsRoot: false,
+            IsSocket: true,
+            HasContainedSlotItem: true,
+            SourceRenderer: "MeshRenderer",
+            Mesh: new CapturedMeshSnapshot("plate_mesh", CapturedMeshSource.Immediate(quad0), [0]),
+            Extras: new InspectExportNodeExtras("tpl_plate", "id_plate", "Front_plate", "root/Front_plate", true, "MeshRenderer"));
+
+        var emptyChamberSocket = new CapturedNodeSnapshot(
+            "patron_in_weapon",
+            new LocalTransform(new Vector3(0f, 0.05f, 0.1f), Quaternion.Identity, Vector3.One),
+            IsRoot: false,
+            IsSocket: true,
+            HasContainedSlotItem: false,
+            SourceRenderer: "None",
+            Extras: new InspectExportNodeExtras("", "", "patron_in_weapon", "root/patron_in_weapon", false, "None"));
+
+        var reticleNode = new CapturedNodeSnapshot(
+            "reticle_plane",
+            LocalTransform.Identity,
+            IsRoot: false,
+            IsSocket: false,
+            HasContainedSlotItem: false,
+            SourceRenderer: "MeshRenderer",
+            Mesh: new CapturedMeshSnapshot("reticle_mesh", CapturedMeshSource.Immediate(quad1), [1]),
+            Extras: new InspectExportNodeExtras("tpl", "id", "", "root", true, "MeshRenderer"));
+
+        var magNode = new CapturedNodeSnapshot(
+            "mag_body",
+            LocalTransform.Identity,
+            IsRoot: false,
+            IsSocket: false,
+            HasContainedSlotItem: false,
+            SourceRenderer: "MeshRenderer",
+            Mesh: new CapturedMeshSnapshot("mag_mesh", CapturedMeshSource.Immediate(quad2), [2]),
+            Extras: new InspectExportNodeExtras("tpl", "id", "", "root", true, "MeshRenderer"));
+
+        var smapNode = new CapturedNodeSnapshot(
+            "smap_part",
+            LocalTransform.Identity,
+            IsRoot: false,
+            IsSocket: false,
+            HasContainedSlotItem: false,
+            SourceRenderer: "MeshRenderer",
+            Mesh: new CapturedMeshSnapshot("smap_mesh", CapturedMeshSource.Immediate(quad3), [3]),
+            Extras: new InspectExportNodeExtras("tpl", "id", "", "root", true, "MeshRenderer"));
+
+        var root = new CapturedNodeSnapshot(
+            "armor_root",
+            LocalTransform.Identity,
+            IsRoot: true,
+            IsSocket: false,
+            HasContainedSlotItem: false,
+            SourceRenderer: "None",
+            Extras: rootExtras,
+            Children: [frontPlateSocket, emptyChamberSocket, reticleNode, magNode, smapNode]);
+
+        CompiledGlbResult compiled = ExportSnapshotPipeline.CompileToGlb(
+            new CapturedSceneSnapshot("wave2_contracts", root, materials, rootExtras, IncludeEmptySockets: true));
+
+        Assert.Equal(1, compiled.SceneResult.OccupiedSocketCount);
+        Assert.Equal(1, compiled.SceneResult.EmptySocketCount);
+        Assert.Equal(0f, compiled.SceneResult.Scene.Materials[3].NormalScale);
+
+        using var ms = new MemoryStream(compiled.GlbBytes);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        // Non-mod_ sockets preserved (occupied Front_plate + empty patron_in_weapon)
+        Node plate = Assert.Single(model.LogicalNodes, n => n.Name == "Front_plate");
+        Assert.Equal("Front_plate", plate.Extras["inspectExport"]!["slotId"]!.GetValue<string>());
+        Node chamber = Assert.Single(model.LogicalNodes, n => n.Name == "patron_in_weapon");
+        Assert.Equal("patron_in_weapon", chamber.Extras["inspectExport"]!["slotId"]!.GetValue<string>());
+        Assert.False(chamber.Extras["inspectExport"]!["occupied"]!.GetValue<bool>());
+
+        // 0: Glass lens -> OPAQUE, Alpha=1.0, Transmission=0.92, IOR=1.52
+        Material glass = Assert.Single(model.LogicalMaterials, m => m.Name == "back_lens_glass");
+        Assert.Equal(AlphaMode.OPAQUE, glass.Alpha);
+        Assert.InRange(MathF.Abs(glass.FindChannel("BaseColor")!.Value.Color.W - 1f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(glass.FindChannel("Transmission")!.Value.GetFactor("TransmissionFactor") - 0.92f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(glass.IndexOfRefraction - 1.52f), 0f, 1e-4f);
+
+        // 1: Reticle -> BLEND, NO Transmission, BaseColor PNG has 0 alpha on black pixels and 255 on red pixels, EmissiveStrength >= 1.5
+        Material reticle = Assert.Single(model.LogicalMaterials, m => m.Name == "scope_reticle");
+        Assert.Equal(AlphaMode.BLEND, reticle.Alpha);
+        Assert.Null(reticle.FindChannel("Transmission"));
+        Assert.True(reticle.FindChannel("Emissive")!.Value.GetFactor("EmissiveStrength") >= 1.5f);
+        byte[] reticleBcPng = reticle.FindChannel("BaseColor")!.Value.Texture.PrimaryImage.Content.Content.ToArray();
+        (_, _, byte retColorType, byte[] retRgba) = DecodePngToRgba(reticleBcPng);
+        Assert.Equal(6, retColorType); // RGBA8
+        Assert.Equal(0, retRgba[3]);   // black pixel -> alpha 0
+        Assert.Equal(255, retRgba[7]); // red reticle pixel -> alpha 255
+
+        // 2: DepthZwrite windowed mag -> BLEND, NO Transmission
+        Material pmag = Assert.Single(model.LogicalMaterials, m => m.Name == "pmag_window");
+        Assert.Equal(AlphaMode.BLEND, pmag.Alpha);
+        Assert.Null(pmag.FindChannel("Transmission"));
+
+        // 3: SMap missing _SpecMap -> RGB24 PNG (colorType 2, alpha=255), never leaking _MainTex.a=40
+        Material smapNoSpec = Assert.Single(model.LogicalMaterials, m => m.Name == "smap_missing_spec");
+        byte[] smapBcPng = smapNoSpec.FindChannel("BaseColor")!.Value.Texture.PrimaryImage.Content.Content.ToArray();
+        (_, _, byte smapColorType, byte[] smapRgba) = DecodePngToRgba(smapBcPng);
+        Assert.Equal(2, smapColorType); // RGB24 (opaque alpha)
+        Assert.Equal(255, smapRgba[3]);
+    }
+
+    [Fact]
     public void Benchmark_ParallelFastAndCompactEncoding_MeasuresBeforeAndAfterTimings()
     {
         // 4 materials x 3 maps = 12 unique 1024x1024 textures (realistic mid/large modded weapon subset)

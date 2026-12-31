@@ -118,6 +118,7 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         bool isGlassOrOptic = IsGlassOrOpticLensShader(shaderName);
         bool isReticle = !isGlassOrOptic && IsReticleShader(shaderName);
         bool isDepthZwrite = IsDepthZwriteShader(shaderName);
+        bool isUnlit = !isGlassOrOptic && !isReticle && ExportSnapshotPipeline.IsUnlitShader(shaderName);
 
         Texture? specMapTex = GetTextureSafe(mat, "_SpecMap");
         bool isEftSMap = IsEftBumpedSpecularSMap(shaderName, specMapTex);
@@ -127,19 +128,35 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         MaterialAlphaMode alphaMode = DetermineAlphaMode(shaderName, renderType, renderQueue, mat, isGlassOrOptic, isReticle, isDepthZwrite);
         float alphaCutoff = TryGetFloat(mat, "_Cutoff", out float cutoffVal) ? Math.Clamp(cutoffVal, 0f, 1f) : 0.5f;
 
-        // Read base color factor (_Color / _BaseColor) in linear space
+        // Read base color factor (_Color / _BaseColor) in linear space.
+        // Force W = 1 on Opaque materials and SMap cutouts (where _SpecMap.g, not _Color.a, drives alpha).
+        bool forceOpaqueBaseColorAlpha = alphaMode == MaterialAlphaMode.Opaque || (alphaMode == MaterialAlphaMode.Mask && isEftSMap);
         SysVector4 baseColorFactor = SysVector4.One;
         if (TryGetLinearColor(mat, "_Color", out SysVector4 cLin))
         {
-            baseColorFactor = new SysVector4(cLin.X, cLin.Y, cLin.Z, alphaMode == MaterialAlphaMode.Opaque ? 1f : cLin.W);
+            baseColorFactor = new SysVector4(cLin.X, cLin.Y, cLin.Z, forceOpaqueBaseColorAlpha ? 1f : cLin.W);
         }
         else if (TryGetLinearColor(mat, "_BaseColor", out SysVector4 bcLin))
         {
-            baseColorFactor = new SysVector4(bcLin.X, bcLin.Y, bcLin.Z, alphaMode == MaterialAlphaMode.Opaque ? 1f : bcLin.W);
+            baseColorFactor = new SysVector4(bcLin.X, bcLin.Y, bcLin.Z, forceOpaqueBaseColorAlpha ? 1f : bcLin.W);
         }
 
-        Texture? mainTex = GetTextureSafe(mat, "_MainTex") ?? GetTextureSafe(mat, "_BaseMap");
+        string? mainTexProp = null;
+        Texture? mainTex = GetTextureSafe(mat, "_MainTex");
+        if (mainTex != null)
+        {
+            mainTexProp = "_MainTex";
+        }
+        else
+        {
+            mainTex = GetTextureSafe(mat, "_BaseMap");
+            if (mainTex != null)
+            {
+                mainTexProp = "_BaseMap";
+            }
+        }
         CapturedTextureRef? mainTexRef = mainTex != null ? ReadTextureRef(mainTex, mainTex.width, mainTex.height) : null;
+        TextureUvTransform? textureTransform = TryReadTextureTransform(mat, mainTexProp);
 
         Texture? metalGlossTex = GetTextureSafe(mat, "_MetallicGlossMap");
         bool needsSpecMapForMr = !isGlassOrOptic && !isReticle && !isDepthZwrite && metalGlossTex == null && isEftSMap;
@@ -214,12 +231,27 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         float specValsX = TryGetVectorX(mat, "_SpecVals", out float svx) ? svx : 1.1f;
 
         float fallbackMetallic = TryGetFloat(mat, "_Metallic", out float mVal) ? Math.Clamp(mVal, 0f, 1f) : 0f;
-        float fallbackSmoothness = TryGetFloat(mat, "_Glossiness", out float glFallback) ? Math.Clamp(glFallback, 0f, 1f) : 0.35f;
-        float fallbackRoughness = 1f - fallbackSmoothness;
+        float fallbackRoughness;
+        if (TryGetFloat(mat, "_Roughness", out float roughFallback))
+        {
+            fallbackRoughness = Math.Clamp(roughFallback, 0f, 1f);
+        }
+        else if (TryGetFloat(mat, "_Smoothness", out float smoothFallback))
+        {
+            fallbackRoughness = 1f - Math.Clamp(smoothFallback, 0f, 1f);
+        }
+        else if (TryGetFloat(mat, "_Glossiness", out float glFallback))
+        {
+            fallbackRoughness = 1f - Math.Clamp(glFallback, 0f, 1f);
+        }
+        else
+        {
+            fallbackRoughness = 0.65f;
+        }
 
         CapturedTextureRef? depthZwriteSpecRef = null;
         CapturedTextureRef? metallicGlossRef = null;
-        if (!isGlassOrOptic && !isReticle)
+        if (!isGlassOrOptic && !isReticle && !isUnlit)
         {
             if (isDepthZwrite)
             {
@@ -239,18 +271,49 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         Texture? reticleMarkTex = emissionMapTex == null && isReticle ? GetTextureSafe(mat, "_MarkTex") : null;
         Texture? emissiveTex = emissionMapTex != null ? emissionMapTex : reticleMarkTex;
 
+        // Scope _EMISSION keyword gate strictly to Unity Standard / URP shaders so EFT custom emissives are unaffected.
+        bool isUnityStandardOrUrp = shaderName.StartsWith("Standard", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("URP", StringComparison.OrdinalIgnoreCase);
+        bool emissionAllowedByKeyword = !isUnityStandardOrUrp || mat.IsKeywordEnabled("_EMISSION");
+
         SysVector3? emissiveFactor = null;
-        if (mat.HasProperty("_EmissionColor"))
+        float emissiveStrength = 1f;
+        if (!emissionAllowedByKeyword)
         {
-            emissiveFactor = TryGetLinearColor(mat, "_EmissionColor", out SysVector4 ecLin)
-                && (ecLin.X > 1e-4f || ecLin.Y > 1e-4f || ecLin.Z > 1e-4f)
-                ? new SysVector3(ecLin.X, ecLin.Y, ecLin.Z)
-                : SysVector3.Zero;
+            emissiveFactor = SysVector3.Zero;
+        }
+        else if (mat.HasProperty("_EmissionColor"))
+        {
+            if (TryGetUnclampedLinearColor(mat, "_EmissionColor", out SysVector4 rawEcLin))
+            {
+                float r = MathF.Max(rawEcLin.X, 0f);
+                float g = MathF.Max(rawEcLin.Y, 0f);
+                float b = MathF.Max(rawEcLin.Z, 0f);
+                float peak = MathF.Max(r, MathF.Max(g, b));
+                if (peak > 1f)
+                {
+                    emissiveFactor = new SysVector3(r / peak, g / peak, b / peak);
+                    emissiveStrength = peak;
+                }
+                else if (peak > 1e-4f)
+                {
+                    emissiveFactor = new SysVector3(r, g, b);
+                }
+                else
+                {
+                    emissiveFactor = SysVector3.Zero;
+                }
+            }
+            else
+            {
+                emissiveFactor = SysVector3.Zero;
+            }
         }
 
         bool hasReticleMark = reticleMarkTex != null;
         bool mayEmit = hasReticleMark || (emissiveFactor is SysVector3 ef ? ef != SysVector3.Zero : emissiveTex != null);
-        CapturedTextureRef? emissiveRef = mayEmit && emissiveTex != null
+        CapturedTextureRef? emissiveRef = !isUnlit && mayEmit && emissiveTex != null
             ? ReadTextureRef(emissiveTex, emissiveTex.width, emissiveTex.height)
             : null;
 
@@ -290,7 +353,10 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
             BumpTexture: bumpRef,
             DepthZwriteSpecTexture: depthZwriteSpecRef,
             MetallicGlossTexture: metallicGlossRef,
-            EmissiveTexture: emissiveRef);
+            EmissiveTexture: emissiveRef,
+            EmissiveStrength: emissiveStrength,
+            IsUnlit: isUnlit,
+            TextureTransform: textureTransform);
     }
 
     private CapturedTextureRef? ReadTextureRef(Texture tex, int targetWidth, int targetHeight)
@@ -463,13 +529,64 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         return false;
     }
 
+    private static bool TryGetUnclampedLinearColor(Material mat, string propName, out SysVector4 linearColor)
+    {
+        if (mat.HasProperty(propName))
+        {
+            try
+            {
+                Color c = mat.GetColor(propName).linear;
+                if (float.IsFinite(c.r) && float.IsFinite(c.g) && float.IsFinite(c.b) && float.IsFinite(c.a))
+                {
+                    linearColor = new SysVector4(c.r, c.g, c.b, c.a);
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+                // Ignore non-color property mismatch
+            }
+        }
+
+        linearColor = SysVector4.One;
+        return false;
+    }
+
+    private static TextureUvTransform? TryReadTextureTransform(Material mat, string? propName)
+    {
+        string targetProp = !string.IsNullOrEmpty(propName)
+            ? propName
+            : (mat.HasProperty("_MainTex") ? "_MainTex" : (mat.HasProperty("_BaseMap") ? "_BaseMap" : string.Empty));
+        if (string.IsNullOrEmpty(targetProp))
+        {
+            return null;
+        }
+
+        try
+        {
+            Vector2 scale = mat.GetTextureScale(targetProp);
+            Vector2 offset = mat.GetTextureOffset(targetProp);
+            if (!float.IsFinite(scale.x) || !float.IsFinite(scale.y) || !float.IsFinite(offset.x) || !float.IsFinite(offset.y))
+            {
+                return null;
+            }
+
+            var tf = new TextureUvTransform(offset.x, offset.y, scale.x, scale.y);
+            return tf.IsIdentity ? null : tf;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private static float ResolveNormalScale(Material mat)
     {
-        if (TryGetFloat(mat, "_NormalIntensity", out float ni) && ni > 0f)
+        if (TryGetFloat(mat, "_NormalIntensity", out float ni) && ni >= 0f)
         {
             return ni;
         }
-        if (TryGetFloat(mat, "_BumpScale", out float bs) && bs > 0f)
+        if (TryGetFloat(mat, "_BumpScale", out float bs) && bs >= 0f)
         {
             return bs;
         }
@@ -477,7 +594,7 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
     }
 
     private static bool IsGlassOrOpticLensShader(string shaderName)
-        => shaderName.Contains("Glass", StringComparison.OrdinalIgnoreCase);
+        => ExportSnapshotPipeline.IsGlassOrOpticLensShader(shaderName);
 
     private static bool IsReticleShader(string shaderName)
         => shaderName.Contains("OpticSight", StringComparison.OrdinalIgnoreCase)
@@ -502,7 +619,14 @@ internal sealed class TextureExtractor(ManualLogSource logger) : IDisposable
         bool isReticle,
         bool isDepthZwrite)
     {
-        if (isGlassOrOptic || isReticle || isDepthZwrite)
+        // Physical glass lenses use Opaque + KHR_materials_transmission (paired with Blender EEVEE raytraced transmission)
+        // so Fresnel reflections stay crisp and BLEND sorting artifacts are avoided.
+        if (isGlassOrOptic)
+        {
+            return MaterialAlphaMode.Opaque;
+        }
+
+        if (isReticle || isDepthZwrite)
         {
             return MaterialAlphaMode.Blend;
         }

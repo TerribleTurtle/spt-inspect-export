@@ -19,6 +19,49 @@ public enum MaterialAlphaMode
     Blend,
 }
 
+public enum ExportProfile
+{
+    /// <summary>
+    /// Centers the item at (0,0,0), flattens boilerplate Tarkov wrappers, groups attachment sub-parts
+    /// under primary body meshes, and strips uniform near-black vertex color streams.
+    /// </summary>
+    BlenderStudio,
+
+    /// <summary>
+    /// Preserves the original Unity (0,0,0) mounting pivot, Unity hierarchy/wrapper structure,
+    /// sibling layout, and vertex colors for mod authoring and prefab round-trips.
+    /// </summary>
+    PreserveUnityLayout,
+}
+
+public enum VertexColorMode
+{
+    Preserve,
+    StripUniformBlack,
+    StripAll,
+}
+
+public readonly record struct TextureUvTransform(
+    float OffsetX,
+    float OffsetY,
+    float ScaleX,
+    float ScaleY)
+{
+    public bool IsIdentity =>
+        MathF.Abs(OffsetX) < 1e-6f
+        && MathF.Abs(OffsetY) < 1e-6f
+        && MathF.Abs(ScaleX - 1f) < 1e-6f
+        && MathF.Abs(ScaleY - 1f) < 1e-6f;
+
+    /// <summary>
+    /// Converts Unity bottom-left UV offset/scale to glTF top-left KHR_texture_transform offset
+    /// matching our UV V-flip (v' = 1 - v) and vertical texture row flip.
+    /// </summary>
+    public Vector2 ToGltfOffset() => new(OffsetX, 1f - OffsetY - ScaleY);
+
+    public Vector2 ToGltfScale() => new(ScaleX, ScaleY);
+}
+
 public sealed record InspectExportNodeExtras(
     string TemplateId,
     string ItemId,
@@ -26,7 +69,8 @@ public sealed record InspectExportNodeExtras(
     string SlotPath,
     bool Occupied,
     string SourceRenderer,
-    IReadOnlyList<string>? ChildSlots = null);
+    IReadOnlyList<string>? ChildSlots = null,
+    IReadOnlyList<float>? OriginOffset = null);
 
 public sealed record InspectExportMaterialExtras(
     string ShaderName,
@@ -53,25 +97,41 @@ public sealed record ExportMaterialDescriptor(
     float? SpecularFactor = null,
     Vector3? SpecularColorFactor = null,
     float? TransmissionFactor = null,
-    float? IndexOfRefraction = null);
+    float? IndexOfRefraction = null,
+    float EmissiveStrength = 1f,
+    bool IsUnlit = false,
+    TextureUvTransform? TextureTransform = null);
 
 public sealed record GltfExportOptions(
     bool FlattenWrappers = false,
     bool CenterOrigin = false,
     bool GroupAttachmentSubParts = false,
-    bool StripVertexColors = false)
+    VertexColorMode VertexColors = VertexColorMode.Preserve)
 {
     public static readonly GltfExportOptions Default = new(
         FlattenWrappers: false,
         CenterOrigin: false,
         GroupAttachmentSubParts: false,
-        StripVertexColors: false);
+        VertexColors: VertexColorMode.Preserve);
 
     public static readonly GltfExportOptions BlenderReady = new(
         FlattenWrappers: true,
         CenterOrigin: true,
         GroupAttachmentSubParts: true,
-        StripVertexColors: true);
+        VertexColors: VertexColorMode.StripUniformBlack);
+
+    public static readonly GltfExportOptions PreserveUnityLayout = new(
+        FlattenWrappers: false,
+        CenterOrigin: false,
+        GroupAttachmentSubParts: false,
+        VertexColors: VertexColorMode.Preserve);
+
+    public static GltfExportOptions ForProfile(ExportProfile profile) => profile switch
+    {
+        ExportProfile.BlenderStudio => BlenderReady,
+        ExportProfile.PreserveUnityLayout => PreserveUnityLayout,
+        _ => BlenderReady,
+    };
 }
 
 public sealed record ExportMeshDescriptor(
@@ -152,7 +212,7 @@ public static class GltfExportBuilder
             rootNodeBuilder,
             materials,
             fallbackMaterial,
-            options.StripVertexColors);
+            options.VertexColors);
 
         var gltfSettings = SceneBuilderSchema2Settings.Default;
         gltfSettings.AllowArmatureDuplicatedNames = true;
@@ -237,76 +297,100 @@ public static class GltfExportBuilder
         for (int i = 0; i < descriptors.Count; i++)
         {
             ExportMaterialDescriptor desc = descriptors[i];
-            var mat = new MaterialBuilder(desc.Name)
-                .WithMetallicRoughnessShader()
-                .WithAlpha(MapAlphaMode(desc.AlphaMode), desc.AlphaCutoff)
+            TextureUvTransform? uvTransform = desc.TextureTransform is TextureUvTransform tf && !tf.IsIdentity
+                ? tf
+                : null;
+
+            MaterialBuilder mat = new MaterialBuilder(desc.Name);
+            if (desc.IsUnlit)
+            {
+                mat.WithUnlitShader();
+            }
+            else
+            {
+                mat.WithMetallicRoughnessShader();
+            }
+
+            mat.WithAlpha(MapAlphaMode(desc.AlphaMode), desc.AlphaCutoff)
                 .WithDoubleSide(desc.DoubleSided);
 
             Vector4 baseColorFactor = desc.BaseColorFactor ?? Vector4.One;
             if (desc.BaseColorPng is not null)
             {
                 mat.WithBaseColor(ImageBuilder.From(new MemoryImage(desc.BaseColorPng), $"{desc.Name}_baseColor"), baseColorFactor);
+                ApplyTextureTransform(mat, KnownChannel.BaseColor, uvTransform);
             }
             else
             {
                 mat.WithBaseColor(baseColorFactor);
             }
 
-            if (desc.MetallicRoughnessPng is not null)
+            if (!desc.IsUnlit)
             {
-                mat.WithMetallicRoughness(
-                    ImageBuilder.From(new MemoryImage(desc.MetallicRoughnessPng), $"{desc.Name}_metallicRoughness"),
-                    desc.MetallicFactor,
-                    desc.RoughnessFactor);
-            }
-            else
-            {
-                mat.WithMetallicRoughness(desc.MetallicFactor, desc.RoughnessFactor);
-            }
-
-            if (desc.NormalPng is not null)
-            {
-                mat.WithNormal(ImageBuilder.From(new MemoryImage(desc.NormalPng), $"{desc.Name}_normal"), desc.NormalScale);
-            }
-
-            if (desc.EmissivePng is not null)
-            {
-                Vector3 emissiveFactor = desc.EmissiveFactor ?? Vector3.One;
-                if (emissiveFactor != Vector3.Zero)
+                if (desc.MetallicRoughnessPng is not null)
                 {
-                    mat.WithEmissive(
-                        ImageBuilder.From(new MemoryImage(desc.EmissivePng), $"{desc.Name}_emissive"),
-                        emissiveFactor,
-                        1f);
+                    mat.WithMetallicRoughness(
+                        ImageBuilder.From(new MemoryImage(desc.MetallicRoughnessPng), $"{desc.Name}_metallicRoughness"),
+                        desc.MetallicFactor,
+                        desc.RoughnessFactor);
+                    ApplyTextureTransform(mat, KnownChannel.MetallicRoughness, uvTransform);
                 }
-            }
-            else if (desc.EmissiveFactor is Vector3 emissiveFactor && emissiveFactor != Vector3.Zero)
-            {
-                mat.WithEmissive(emissiveFactor, 1f);
-            }
+                else
+                {
+                    mat.WithMetallicRoughness(desc.MetallicFactor, desc.RoughnessFactor);
+                }
 
-            if (desc.SpecularFactor is float specFactor && float.IsFinite(specFactor))
-            {
-                mat.WithSpecularFactor(null, Math.Clamp(specFactor, 0f, 1f));
-            }
+                if (desc.NormalPng is not null)
+                {
+                    float normalScale = float.IsFinite(desc.NormalScale) && desc.NormalScale >= 0f ? desc.NormalScale : 1f;
+                    mat.WithNormal(ImageBuilder.From(new MemoryImage(desc.NormalPng), $"{desc.Name}_normal"), normalScale);
+                    ApplyTextureTransform(mat, KnownChannel.Normal, uvTransform);
+                }
 
-            if (desc.SpecularColorFactor is Vector3 specColor)
-            {
-                var clampedSpecColor = new Vector3(
-                    float.IsFinite(specColor.X) ? Math.Clamp(specColor.X, 0f, 1f) : 1f,
-                    float.IsFinite(specColor.Y) ? Math.Clamp(specColor.Y, 0f, 1f) : 1f,
-                    float.IsFinite(specColor.Z) ? Math.Clamp(specColor.Z, 0f, 1f) : 1f);
-                mat.WithSpecularColor(null, clampedSpecColor);
-            }
+                float emissiveStrength = float.IsFinite(desc.EmissiveStrength) && desc.EmissiveStrength > 0f
+                    ? desc.EmissiveStrength
+                    : 1f;
 
-            if (desc.TransmissionFactor is float transmission && float.IsFinite(transmission) && transmission > 0f)
-            {
-                mat.WithTransmission(null, Math.Clamp(transmission, 0f, 1f));
-            }
+                if (desc.EmissivePng is not null)
+                {
+                    Vector3 emissiveFactor = desc.EmissiveFactor ?? Vector3.One;
+                    if (emissiveFactor != Vector3.Zero)
+                    {
+                        mat.WithEmissive(
+                            ImageBuilder.From(new MemoryImage(desc.EmissivePng), $"{desc.Name}_emissive"),
+                            emissiveFactor,
+                            emissiveStrength);
+                        ApplyTextureTransform(mat, KnownChannel.Emissive, uvTransform);
+                    }
+                }
+                else if (desc.EmissiveFactor is Vector3 emissiveFactor && emissiveFactor != Vector3.Zero)
+                {
+                    mat.WithEmissive(emissiveFactor, emissiveStrength);
+                }
 
-            if (desc.IndexOfRefraction is float ior && float.IsFinite(ior) && ior >= 1f)
-            {
-                mat.IndexOfRefraction = ior;
+                if (desc.SpecularFactor is float specFactor && float.IsFinite(specFactor))
+                {
+                    mat.WithSpecularFactor(null, Math.Clamp(specFactor, 0f, 1f));
+                }
+
+                if (desc.SpecularColorFactor is Vector3 specColor)
+                {
+                    var clampedSpecColor = new Vector3(
+                        float.IsFinite(specColor.X) ? Math.Clamp(specColor.X, 0f, 1f) : 1f,
+                        float.IsFinite(specColor.Y) ? Math.Clamp(specColor.Y, 0f, 1f) : 1f,
+                        float.IsFinite(specColor.Z) ? Math.Clamp(specColor.Z, 0f, 1f) : 1f);
+                    mat.WithSpecularColor(null, clampedSpecColor);
+                }
+
+                if (desc.TransmissionFactor is float transmission && float.IsFinite(transmission) && transmission > 0f)
+                {
+                    mat.WithTransmission(null, Math.Clamp(transmission, 0f, 1f));
+                }
+
+                if (desc.IndexOfRefraction is float ior && float.IsFinite(ior) && ior >= 1f)
+                {
+                    mat.IndexOfRefraction = ior;
+                }
             }
 
             if (desc.Extras is not null)
@@ -320,6 +404,17 @@ public static class GltfExportBuilder
         }
 
         return result;
+    }
+
+    private static void ApplyTextureTransform(MaterialBuilder mat, KnownChannel channel, TextureUvTransform? uvTransform)
+    {
+        if (uvTransform is not TextureUvTransform tf)
+        {
+            return;
+        }
+
+        ChannelBuilder? ch = mat.GetChannel(channel);
+        ch?.Texture?.WithTransform(tf.ToGltfOffset(), tf.ToGltfScale());
     }
 
     private static ToolkitAlphaMode MapAlphaMode(MaterialAlphaMode mode) => mode switch
@@ -364,11 +459,11 @@ public static class GltfExportBuilder
         NodeBuilder nodeBuilder,
         MaterialBuilder[] materials,
         MaterialBuilder fallbackMaterial,
-        bool stripVertexColors)
+        VertexColorMode vertexColorMode)
     {
         if (descriptor.Mesh is not null)
         {
-            IMeshBuilder<MaterialBuilder> mesh = BuildMesh(descriptor.Mesh, materials, fallbackMaterial, stripVertexColors);
+            IMeshBuilder<MaterialBuilder> mesh = BuildMesh(descriptor.Mesh, materials, fallbackMaterial, vertexColorMode);
             sceneBuilder.AddRigidMesh(mesh, nodeBuilder);
         }
         else
@@ -384,7 +479,7 @@ public static class GltfExportBuilder
         foreach (ExportNodeDescriptor childDesc in descriptor.Children)
         {
             NodeBuilder childBuilder = CreateNodeBuilder(childDesc, parent: nodeBuilder, forceIdentityTransform: false);
-            AttachNodeAndChildren(sceneBuilder, childDesc, childBuilder, materials, fallbackMaterial, stripVertexColors);
+            AttachNodeAndChildren(sceneBuilder, childDesc, childBuilder, materials, fallbackMaterial, vertexColorMode);
         }
     }
 
@@ -392,11 +487,11 @@ public static class GltfExportBuilder
         ExportMeshDescriptor meshDesc,
         MaterialBuilder[] materials,
         MaterialBuilder fallbackMaterial,
-        bool stripVertexColors)
+        VertexColorMode vertexColorMode)
     {
         DecodedMeshData geo = meshDesc.Geometry;
         bool hasUv1 = geo.Uv1 is not null;
-        bool hasColor = !stripVertexColors && geo.Colors is not null;
+        bool hasColor = ShouldIncludeVertexColors(geo.Colors, vertexColorMode);
 
         if (hasColor && hasUv1)
         {
@@ -516,6 +611,40 @@ public static class GltfExportBuilder
         return new Vector2(float.IsFinite(uv.X) ? uv.X : 0f, float.IsFinite(uv.Y) ? uv.Y : 0f);
     }
 
+    internal static bool ShouldIncludeVertexColors(Vector4[]? colors, VertexColorMode mode)
+    {
+        if (colors is null || colors.Length == 0)
+        {
+            return false;
+        }
+
+        if (mode == VertexColorMode.Preserve)
+        {
+            return true;
+        }
+
+        if (mode == VertexColorMode.StripAll)
+        {
+            return false;
+        }
+
+        // StripUniformBlack: strip only when every vertex color RGB is near-black (<= 0.01),
+        // e.g. Howa Type 20 black vertex color streams that otherwise crush albedo to black in Blender.
+        const float BlackThreshold = 0.01f;
+        for (int i = 0; i < colors.Length; i++)
+        {
+            Vector4 c = colors[i];
+            if ((float.IsFinite(c.X) && c.X > BlackThreshold)
+                || (float.IsFinite(c.Y) && c.Y > BlackThreshold)
+                || (float.IsFinite(c.Z) && c.Z > BlackThreshold))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static Vector4 ClampColor(Vector4 c) => new(
         float.IsFinite(c.X) ? Math.Clamp(c.X, 0f, 1f) : 1f,
         float.IsFinite(c.Y) ? Math.Clamp(c.Y, 0f, 1f) : 1f,
@@ -544,6 +673,17 @@ public static class GltfExportBuilder
                 slots.Add(slot);
             }
             inner["childSlots"] = slots;
+        }
+
+        if (extras.OriginOffset is not null && extras.OriginOffset.Count == 3)
+        {
+            var offsetArr = new JsonArray();
+            for (int i = 0; i < 3; i++)
+            {
+                float v = extras.OriginOffset[i];
+                offsetArr.Add(float.IsFinite(v) ? v : 0f);
+            }
+            inner["originOffset"] = offsetArr;
         }
 
         return new JsonObject { ["inspectExport"] = inner };

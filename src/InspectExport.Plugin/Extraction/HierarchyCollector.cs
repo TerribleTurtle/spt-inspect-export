@@ -73,7 +73,7 @@ internal sealed class HierarchyCollector(
         InspectExportNodeExtras? rootExtras)
     {
         GameObject go = transform.gameObject;
-        bool isSocket = !isRoot && IsModSocket(transform.name);
+        bool isSocket = !isRoot && (IsModSocket(transform.name) || currentSlotMap.ContainsKey(transform.name));
 
         if (!isRoot && !go.activeSelf && !isSocket)
         {
@@ -201,7 +201,7 @@ internal sealed class HierarchyCollector(
                 return (null, "None");
             }
 
-            CapturedMeshSource? meshSource = _meshExtractor.CaptureFromSkinnedMeshRenderer(smr);
+            CapturedMeshSource? meshSource = _meshExtractor.CaptureFromSkinnedMeshRenderer(smr, out bool usedBindPoseFallback);
             if (meshSource is null)
             {
                 return (null, "None");
@@ -209,7 +209,10 @@ internal sealed class HierarchyCollector(
 
             int[] materialIndices = CaptureSharedMaterials(smr.sharedMaterials, meshSource);
             string meshName = (smr.sharedMesh != null ? smr.sharedMesh.name : null) ?? go.name;
-            return (new CapturedMeshSnapshot(meshName, meshSource, materialIndices), "SkinnedMeshRenderer");
+            string sourceRenderer = usedBindPoseFallback
+                ? "SkinnedMeshRenderer (BindPoseFallback)"
+                : "SkinnedMeshRenderer";
+            return (new CapturedMeshSnapshot(meshName, meshSource, materialIndices), sourceRenderer);
         }
 
         MeshRenderer? mr = go.GetComponent<MeshRenderer>();
@@ -394,22 +397,32 @@ internal sealed class HierarchyCollector(
     private static Dictionary<string, Slot> BuildDirectSlotMap(Item? item)
     {
         var map = new Dictionary<string, Slot>(StringComparer.OrdinalIgnoreCase);
-        CompoundItem? compound = item?.TryCast<CompoundItem>();
-        if (compound?.Slots is null)
+        if (item is null)
         {
             return map;
         }
 
-        for (int i = 0; i < compound.Slots.Length; i++)
+        AddSlotArrayToMap(item.TryCast<CompoundItem>()?.Slots, map);
+        AddSlotArrayToMap(item.TryCast<Weapon>()?.Chambers, map);
+        AddSlotArrayToMap(item.TryCast<CylinderMagazine>()?.Camoras, map);
+        return map;
+    }
+
+    private static void AddSlotArrayToMap(Il2CppReferenceArray<Slot>? slots, Dictionary<string, Slot> map)
+    {
+        if (slots is null)
         {
-            Slot? slot = compound.Slots[i];
+            return;
+        }
+
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Slot? slot = slots[i];
             if (slot is not null && !string.IsNullOrEmpty(slot.ID))
             {
                 map[slot.ID] = slot;
             }
         }
-
-        return map;
     }
 
     private static bool IsModSocket(string name)

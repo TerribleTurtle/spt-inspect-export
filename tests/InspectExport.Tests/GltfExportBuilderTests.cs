@@ -597,6 +597,121 @@ public sealed class GltfExportBuilderTests
         Assert.All(fallbackNode.Mesh.Primitives, p => Assert.Equal(fallback, p.Material));
     }
 
+    [Fact]
+    public void BuildGlb_ExportProfiles_BlenderStudioRecordsOriginOffsetAndKeepsNonBlackVertexColors_PreserveUnityLayoutKeepsPivotAndWrappers()
+    {
+        var nonBlackGeo = new DecodedMeshData(
+            Positions: [new(1f, 2f, 3f), new(2f, 2f, 3f), new(1f, 3f, 3f)],
+            Normals: [Vector3.UnitZ, Vector3.UnitZ, Vector3.UnitZ],
+            Uv0: [new(0, 0), new(1, 0), new(0, 1)],
+            Uv1: null,
+            Colors: [new(0.8f, 0.2f, 0.1f, 1f), new(0.1f, 0.9f, 0.2f, 1f), new(0.2f, 0.3f, 0.9f, 1f)],
+            SubMeshes: [new(0, [0, 1, 2])]);
+
+        var rootExtras = new InspectExportNodeExtras("tpl_optic", "id_optic", "root", "root", true, "None");
+        var bodyNode = new ExportNodeDescriptor(
+            "optic_body_LOD0",
+            LocalTransform.Identity,
+            new ExportMeshDescriptor("optic_body_LOD0", nonBlackGeo),
+            new InspectExportNodeExtras("tpl_optic", "id_optic", "", "root", true, "MeshRenderer"));
+        var wrapperNode = new ExportNodeDescriptor("Weapon_root", LocalTransform.Identity, null, null, [bodyNode]);
+        var rootNode = new ExportNodeDescriptor("optic_container", LocalTransform.Identity, null, rootExtras, [wrapperNode]);
+        var scene = new ExportSceneDescriptor("optic_profile_test", rootNode, [new ExportMaterialDescriptor("mat0")], rootExtras);
+
+        // 1) BlenderStudio: flattens Weapon_root, centers AABB, records originOffset, preserves non-black COLOR_0
+        byte[] studioGlb = GltfExportBuilder.BuildGlb(scene, GltfExportOptions.ForProfile(ExportProfile.BlenderStudio));
+        using (var ms = new MemoryStream(studioGlb))
+        {
+            ModelRoot model = ModelRoot.ReadGLB(ms);
+            Assert.DoesNotContain(model.LogicalNodes, n => n.Name == "Weapon_root");
+            Node root = Assert.Single(model.LogicalScenes[0].VisualChildren);
+            JsonObject ie = Assert.IsType<JsonObject>(root.Extras["inspectExport"]);
+            JsonArray originOffset = Assert.IsType<JsonArray>(ie["originOffset"]);
+            Assert.Equal(3, originOffset.Count);
+            // Unity AABB center is (1.5, 2.5, 3.0) -> -center is (-1.5, -2.5, -3.0) -> MirrorPosition gives (+1.5, -2.5, -3.0)
+            Assert.InRange(MathF.Abs((float)originOffset[0]!.GetValue<double>() - 1.5f), 0f, 1e-4f);
+            Assert.InRange(MathF.Abs((float)originOffset[1]!.GetValue<double>() - (-2.5f)), 0f, 1e-4f);
+            Assert.InRange(MathF.Abs((float)originOffset[2]!.GetValue<double>() - (-3.0f)), 0f, 1e-4f);
+
+            MeshPrimitive prim = Assert.Single(model.LogicalMeshes[0].Primitives);
+            Assert.NotNull(prim.GetVertexAccessor("COLOR_0"));
+        }
+
+        // 2) PreserveUnityLayout: keeps Weapon_root, preserves Unity (0,0,0) pivot (no originOffset), keeps vertex colors
+        byte[] unityGlb = GltfExportBuilder.BuildGlb(scene, GltfExportOptions.ForProfile(ExportProfile.PreserveUnityLayout));
+        using (var ms = new MemoryStream(unityGlb))
+        {
+            ModelRoot model = ModelRoot.ReadGLB(ms);
+            Assert.Contains(model.LogicalNodes, n => n.Name == "Weapon_root");
+            Node root = Assert.Single(model.LogicalScenes[0].VisualChildren);
+            JsonObject ie = Assert.IsType<JsonObject>(root.Extras["inspectExport"]);
+            Assert.Null(ie["originOffset"]);
+
+            Node body = Assert.Single(model.LogicalNodes, n => n.Name == "optic_body_LOD0");
+            IList<Vector3> positions = body.Mesh.Primitives[0].GetVertexAccessor("POSITION").AsVector3Array();
+            // Original Unity vertex (1, 2, 3) mirrored without centering -> (-1, 2, 3)
+            Assert.Contains(positions, p => MathF.Abs(p.X - (-1f)) < 1e-4f && MathF.Abs(p.Y - 2f) < 1e-4f && MathF.Abs(p.Z - 3f) < 1e-4f);
+            Assert.NotNull(body.Mesh.Primitives[0].GetVertexAccessor("COLOR_0"));
+        }
+    }
+
+    [Fact]
+    public void BuildGlb_WiresKhrTextureTransformVFlip_KhrMaterialsUnlit_AndHdrEmissiveStrength()
+    {
+        var geo0 = CreateUnitQuadMesh(materialIndex: 0, size: 0.1f);
+        var geo1 = CreateUnitQuadMesh(materialIndex: 1, size: 0.1f);
+        var extras = new InspectExportNodeExtras("tpl", "itm", "root", "root", true, "MeshRenderer");
+        byte[] png = TextureChannelPacker.EncodePngRgb24FromRgba([200, 100, 50, 255], 1, 1);
+
+        // Unity UV offset=(0.1, 0.2), scale=(2.0, 3.0) -> glTF V-flipped offset=(0.1, 1 - 0.2 - 3.0) = (0.1, -2.2), scale=(2.0, 3.0)
+        var uvTransform = new TextureUvTransform(OffsetX: 0.1f, OffsetY: 0.2f, ScaleX: 2.0f, ScaleY: 3.0f);
+        var pbrMat = new ExportMaterialDescriptor(
+            Name: "tiled_hdr_mat",
+            BaseColorPng: png,
+            NormalPng: png,
+            NormalScale: 0f,
+            EmissivePng: png,
+            EmissiveFactor: new Vector3(1f, 0.5f, 0.25f),
+            EmissiveStrength: 3.5f,
+            TextureTransform: uvTransform);
+
+        var unlitMat = new ExportMaterialDescriptor(
+            Name: "tritium_unlit_mat",
+            BaseColorFactor: new Vector4(0.1f, 1f, 0.2f, 1f),
+            BaseColorPng: png,
+            IsUnlit: true,
+            TextureTransform: uvTransform);
+
+        var child = new ExportNodeDescriptor("unlit_part", LocalTransform.Identity, new ExportMeshDescriptor("m1", geo1), extras);
+        var scene = new ExportSceneDescriptor(
+            "shader_extensions_test",
+            new ExportNodeDescriptor("root", LocalTransform.Identity, new ExportMeshDescriptor("m0", geo0), extras, [child]),
+            [pbrMat, unlitMat],
+            extras);
+
+        byte[] glb = GltfExportBuilder.BuildGlb(scene);
+        using var ms = new MemoryStream(glb);
+        ModelRoot model = ModelRoot.ReadGLB(ms);
+
+        Assert.Contains("KHR_texture_transform", model.ExtensionsUsed);
+        Assert.Contains("KHR_materials_unlit", model.ExtensionsUsed);
+        Assert.Contains("KHR_materials_emissive_strength", model.ExtensionsUsed);
+
+        Material mat0 = Assert.Single(model.LogicalMaterials, m => m.Name == "tiled_hdr_mat");
+        TextureTransform? bcTf = mat0.FindChannel("BaseColor")?.TextureTransform;
+        Assert.NotNull(bcTf);
+        Assert.InRange(MathF.Abs(bcTf.Offset.X - 0.1f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(bcTf.Offset.Y - (-2.2f)), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(bcTf.Scale.X - 2.0f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(bcTf.Scale.Y - 3.0f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(mat0.FindChannel("Normal")!.Value.GetFactor("NormalScale") - 0f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(mat0.FindChannel("Emissive")!.Value.GetFactor("EmissiveStrength") - 3.5f), 0f, 1e-4f);
+
+        Material mat1 = Assert.Single(model.LogicalMaterials, m => m.Name == "tritium_unlit_mat");
+        Assert.True(mat1.Unlit);
+        Assert.NotNull(mat1.FindChannel("BaseColor")?.TextureTransform);
+    }
+
     private static readonly LocalTransform SyntheticScopeUnityTransform = new(
         new Vector3(0.02f, 0.14f, 0.25f),
         Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(0.35f, -0.2f, 0.1f)),

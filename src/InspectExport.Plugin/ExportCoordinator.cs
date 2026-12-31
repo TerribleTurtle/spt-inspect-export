@@ -48,6 +48,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             // Capture all config entries on the main thread into an immutable pure-C# record.
             var jobSettings = new ExportJobSettings(
                 ExportDirectory: ResolveExportDirectory(),
+                ExportProfile: ExportConfig.ExportProfile.Value,
                 IncludeEmptySockets: ExportConfig.IncludeEmptySockets.Value,
                 OverwriteExisting: ExportConfig.OverwriteExisting.Value,
                 CompressionMode: ExportConfig.TextureCompression.Value,
@@ -138,10 +139,11 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 job.BundleSnapshot,
                 msg => warnings.Enqueue(msg));
 
+            GltfExportOptions gltfOptions = GltfExportOptions.ForProfile(settings.ExportProfile);
             var pipelineOptions = new ExportPipelineOptions(
                 CompressionMode: settings.CompressionMode,
                 MaxDegreeOfParallelism: settings.MaxDegreeOfParallelism,
-                GltfOptions: GltfExportOptions.BlenderReady);
+                GltfOptions: gltfOptions);
 
             int capturedMaterialCount = job.SceneSnapshot.Materials.Count;
             CompiledSceneResult sceneResult = CompileSceneAndReleaseSnapshot(
@@ -165,7 +167,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             }
 
             var glbSw = Stopwatch.StartNew();
-            byte[] glbBytes = GltfExportBuilder.BuildGlb(sceneResult.Scene, GltfExportOptions.BlenderReady);
+            byte[] glbBytes = GltfExportBuilder.BuildGlb(sceneResult.Scene, gltfOptions);
             glbSw.Stop();
             long glbBuildMs = glbSw.ElapsedMilliseconds;
 
@@ -438,6 +440,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
 
     private sealed record ExportJobSettings(
         string ExportDirectory,
+        ExportProfile ExportProfile,
         bool IncludeEmptySockets,
         bool OverwriteExisting,
         PngCompressionMode CompressionMode,
