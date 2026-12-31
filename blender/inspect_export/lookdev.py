@@ -2,6 +2,8 @@
 
 import json
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import bpy
 from bpy.props import EnumProperty
@@ -60,6 +62,14 @@ def _find_normal_map_node(mat: bpy.types.Material) -> bpy.types.Node | None:
     if nm.type == "NORMAL_MAP" and "Strength" in nm.inputs:
         return nm
     return None
+
+
+def has_principled_bsdf(mat: bpy.types.Material) -> bool:
+    return _find_principled_bsdf(mat) is not None
+
+
+def has_normal_map_node(mat: bpy.types.Material) -> bool:
+    return _find_normal_map_node(mat) is not None
 
 
 def _get_or_create_studio_collection(context: bpy.types.Context) -> bpy.types.Collection:
@@ -165,6 +175,23 @@ def _build_cyclorama_mesh(mesh: bpy.types.Mesh) -> None:
         poly.use_smooth = True
 
 
+def _sync_backdrop_transform(
+    backdrop: bpy.types.Object,
+    center: Vector,
+    floor_z: float,
+    radius: float,
+) -> None:
+    # Rotate local +Y curved riser to sit squarely behind the subject along camera forward XY
+    look_x = -STUDIO_VIEW_DIR.x
+    look_y = -STUDIO_VIEW_DIR.y
+    backdrop_yaw = math.atan2(-look_x, look_y)
+
+    scale = max(radius * 4.5, 1.5)
+    backdrop.location = Vector((center.x, center.y, floor_z - 0.002))
+    backdrop.rotation_euler = (0.0, 0.0, backdrop_yaw)
+    backdrop.scale = Vector((scale, scale, scale))
+
+
 def _upsert_backdrop(
     studio_col: bpy.types.Collection,
     center: Vector,
@@ -186,15 +213,7 @@ def _upsert_backdrop(
     else:
         obj.data.materials.append(mat)
 
-    # Rotate local +Y curved riser to sit squarely behind the subject along camera forward XY
-    look_x = -STUDIO_VIEW_DIR.x
-    look_y = -STUDIO_VIEW_DIR.y
-    backdrop_yaw = math.atan2(-look_x, look_y)
-
-    scale = max(radius * 4.5, 1.5)
-    obj.location = Vector((center.x, center.y, floor_z - 0.002))
-    obj.rotation_euler = (0.0, 0.0, backdrop_yaw)
-    obj.scale = Vector((scale, scale, scale))
+    _sync_backdrop_transform(obj, center=center, floor_z=floor_z, radius=radius)
     obj.hide_select = True
     importer.move_objects_to_collection([obj], studio_col)
     return obj
@@ -373,8 +392,18 @@ def setup_studio(context: bpy.types.Context, root: bpy.types.Object | None = Non
     return studio_col
 
 
+def _refresh_cycles_devices(cp: object) -> None:
+    if hasattr(cp, "refresh_devices"):
+        cp.refresh_devices()
+    elif hasattr(cp, "get_devices"):
+        cp.get_devices()
+
+
 def _configure_cycles_gpu_if_available(context: bpy.types.Context) -> str:
-    """Enables the fastest available Cycles GPU backend, returning the chosen backend or 'CPU'."""
+    """Enables the fastest available Cycles GPU backend only when none is configured yet.
+
+    Respects existing user compute_device_type and per-device toggles without overwriting them.
+    """
     prefs_root = getattr(context, "preferences", None)
     cycles_addon = prefs_root.addons.get("cycles") if prefs_root is not None else None
     if cycles_addon is None or cycles_addon.preferences is None:
@@ -383,19 +412,16 @@ def _configure_cycles_gpu_if_available(context: bpy.types.Context) -> str:
     cp = cycles_addon.preferences
     current_type = str(getattr(cp, "compute_device_type", "NONE"))
     if current_type != "NONE":
-        cp.get_devices()
-        gpu_devs = [d for d in cp.devices if d.type == current_type]
-        if gpu_devs:
-            for dev in cp.devices:
-                dev.use = dev.type == current_type
-            return current_type
+        _refresh_cycles_devices(cp)
+        enabled_devs = [d for d in cp.devices if d.type == current_type and getattr(d, "use", False)]
+        return current_type if enabled_devs else "CPU"
 
     for backend in ("OPTIX", "CUDA", "METAL", "HIP", "ONEAPI"):
         try:
             cp.compute_device_type = backend
         except TypeError:
             continue
-        cp.get_devices()
+        _refresh_cycles_devices(cp)
         gpu_devs = [d for d in cp.devices if d.type == backend]
         if gpu_devs:
             for dev in cp.devices:
@@ -451,6 +477,10 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
         scene.render.resolution_x = 1920
         scene.render.resolution_y = 1080
         scene.render.resolution_percentage = 100
+        eevee = getattr(scene, "eevee", None)
+        if eevee is not None and hasattr(eevee, "use_raytracing"):
+            eevee.use_raytracing = True
+        importer.configure_eevee_glass_materials(list(scene.objects))
         _apply_agx_look(scene, "AgX - Medium High Contrast")
         return "1080p EEVEE Fast Preview (AgX)"
 
@@ -460,30 +490,59 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
 # --- Reversible Material Helpers ---
 
 
-def collect_item_materials(
+@dataclass(frozen=True)
+class MaterialScopeSummary:
+    all_mats: tuple[bpy.types.Material, ...]
+    weapon_mats: tuple[bpy.types.Material, ...]
+    glass_mats: tuple[bpy.types.Material, ...]
+
+
+_EMPTY_MATERIAL_SUMMARY = MaterialScopeSummary(all_mats=(), weapon_mats=(), glass_mats=())
+_MATERIAL_SUMMARY_CACHE: dict[tuple[int, int, int, int, int], MaterialScopeSummary] = {}
+
+
+def _clear_material_cache() -> None:
+    _MATERIAL_SUMMARY_CACHE.clear()
+
+
+metadata.register_cache_invalidator(_clear_material_cache)
+
+
+def get_cached_material_summary(
     root: bpy.types.Object | None,
     *,
     part_only: bpy.types.Object | None = None,
-) -> list[bpy.types.Material]:
-    """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
-    if part_only is not None and part_only.type == "MESH":
-        seen_part: set[int] = set()
-        part_mats: list[bpy.types.Material] = []
-        for slot in part_only.material_slots:
-            mat = slot.material
-            if mat is None:
-                continue
-            ptr = mat.as_pointer()
-            if ptr not in seen_part:
-                seen_part.add(ptr)
-                part_mats.append(mat)
-        return part_mats
+) -> MaterialScopeSummary:
+    """Fast Panel.draw()-safe cached weapon/glass material classification for root or a single part."""
+    if root is None and (part_only is None or part_only.type != "MESH"):
+        return _EMPTY_MATERIAL_SUMMARY
 
-    if root is None:
-        return []
+    root_ptr = root.as_pointer() if root is not None else 0
+    part_ptr = part_only.as_pointer() if (part_only is not None and part_only.type == "MESH") else 0
+    cache_key = (part_ptr, *metadata.get_cache_stamp(root_ptr))
+
+    cached = _MATERIAL_SUMMARY_CACHE.get(cache_key)
+    if cached is not None:
+        if metadata.are_valid_ids(cached.all_mats):
+            return cached
+        metadata.invalidate_ui_cache()
+        cache_key = (part_ptr, *metadata.get_cache_stamp(root_ptr))
+
+    if len(_MATERIAL_SUMMARY_CACHE) > 32:
+        _MATERIAL_SUMMARY_CACHE.clear()
+
+    if part_only is not None and part_only.type == "MESH":
+        objs: tuple[bpy.types.Object, ...] = (part_only,)
+    elif root is not None:
+        objs = metadata.get_cached_subtree(root)
+    else:
+        objs = ()
+
     seen: set[int] = set()
-    mats: list[bpy.types.Material] = []
-    for obj in metadata.iter_subtree(root):
+    all_mats: list[bpy.types.Material] = []
+    weapon_mats: list[bpy.types.Material] = []
+    glass_mats: list[bpy.types.Material] = []
+    for obj in objs:
         if obj.type != "MESH":
             continue
         for slot in obj.material_slots:
@@ -491,10 +550,31 @@ def collect_item_materials(
             if mat is None:
                 continue
             ptr = mat.as_pointer()
-            if ptr not in seen:
-                seen.add(ptr)
-                mats.append(mat)
-    return mats
+            if ptr in seen:
+                continue
+            seen.add(ptr)
+            all_mats.append(mat)
+            if is_weapon_material(mat):
+                weapon_mats.append(mat)
+            elif is_glass_material(mat):
+                glass_mats.append(mat)
+
+    summary = MaterialScopeSummary(
+        all_mats=tuple(all_mats),
+        weapon_mats=tuple(weapon_mats),
+        glass_mats=tuple(glass_mats),
+    )
+    _MATERIAL_SUMMARY_CACHE[cache_key] = summary
+    return summary
+
+
+def collect_item_materials(
+    root: bpy.types.Object | None,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> list[bpy.types.Material]:
+    """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
+    return list(get_cached_material_summary(root, part_only=part_only).all_mats)
 
 
 def _is_material_shared_with_other_objects(mat: bpy.types.Material, part: bpy.types.Object) -> bool:
@@ -552,6 +632,7 @@ def _ensure_isolated_part_materials(
 
     if changed:
         part[PROP_ORIG_PART_MATS] = json.dumps(orig_map)
+        metadata.invalidate_ui_cache()
 
 
 def _restore_part_isolated_materials(part: bpy.types.Object, *, only_unmodified_clones: bool) -> int:
@@ -597,6 +678,9 @@ def _restore_part_isolated_materials(part: bpy.types.Object, *, only_unmodified_
     for clone_mat in clones_to_prune:
         if clone_mat.users == 0:
             bpy.data.materials.remove(clone_mat)
+
+    if restored > 0:
+        metadata.invalidate_ui_cache()
 
     return restored
 
@@ -862,17 +946,32 @@ def get_scope_material_slider(
     *,
     is_glass: bool,
     part_only: bpy.types.Object | None = None,
+    predicate: Callable[[bpy.types.Material], bool] | None = None,
+    bsdf_socket_name: str | None = None,
 ) -> float:
-    """Reads live slider value directly from the first matching material in scope so PART/ITEM never desync."""
-    for mat in collect_item_materials(root, part_only=part_only):
-        matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
-        if not matches:
+    """Reads live slider value directly from the first matching material in scope so PART/ITEM never desync.
+
+    When predicate is supplied, skips materials that the corresponding setter would skip (e.g. normal-map-less
+    materials for Detail Sharpness). When bsdf_socket_name is supplied and no slider property is stored yet,
+    returns 1.0 for linked sockets (multiplier baseline) or the live BSDF socket default instead of a hardcoded default.
+    """
+    summary = get_cached_material_summary(root, part_only=part_only)
+    target_mats = summary.glass_mats if is_glass else summary.weapon_mats
+    for mat in target_mats:
+        if predicate is not None and not predicate(mat):
             continue
         if prop_key in mat:
             try:
                 return float(mat[prop_key])
             except (TypeError, ValueError):
                 return default
+        if bsdf_socket_name is not None:
+            bsdf = _find_principled_bsdf(mat)
+            if bsdf is not None and bsdf_socket_name in bsdf.inputs:
+                sock = bsdf.inputs[bsdf_socket_name]
+                if sock.is_linked:
+                    return 1.0
+                return max(0.0, min(1.0, float(sock.default_value)))
         return default
     return default
 
@@ -881,9 +980,9 @@ def has_modified_materials(root: bpy.types.Object | None) -> bool:
     """True if any material assigned to root currently carries reversible lookdev edits."""
     if root is None:
         return False
-    if any(PROP_ORIG_PART_MATS in obj for obj in metadata.iter_subtree(root)):
+    if any(PROP_ORIG_PART_MATS in obj for obj in metadata.get_cached_subtree(root)):
         return True
-    return any(PROP_ORIG_MAT in mat for mat in collect_item_materials(root))
+    return any(PROP_ORIG_MAT in mat for mat in get_cached_material_summary(root).all_mats)
 
 
 _SINGLE_PROP_RESET_MAP: dict[str, tuple[str, str | None, str, bool]] = {
@@ -1063,6 +1162,16 @@ class INSPECTEXPORT_OT_frame_active_item(bpy.types.Operator):
         if not frame_active_item(context, root, camera=cam):
             self.report({"WARNING"}, "Active item has no mesh geometry to frame")
             return {"CANCELLED"}
+
+        backdrop = _find_studio_object("backdrop")
+        if backdrop is not None:
+            bounds = metadata.compute_subtree_world_aabb(root)
+            if bounds is not None:
+                min_v, max_v = bounds
+                center = (min_v + max_v) * 0.5
+                radius = max((max_v - min_v).length * 0.5, 0.25)
+                _sync_backdrop_transform(backdrop, center=center, floor_z=min_v.z, radius=radius)
+                context.view_layer.update()
 
         self.report({"INFO"}, f"Framed {metadata.strip_blender_dup_suffix(root.name)}")
         return {"FINISHED"}

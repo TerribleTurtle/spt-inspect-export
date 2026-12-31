@@ -192,8 +192,12 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
     private RectTransform? _anchorSibling;
     private float _gap;
     private int _lastChildCount = -1;
+    private float _lastAnchorX = float.NaN;
+    private float _lastAnchorY = float.NaN;
     private float _lastAnchorWidth = -1f;
     private float _lastSelfWidth = -1f;
+    private float _lastMinSiblingLeftEdge = float.NaN;
+    private readonly List<SiblingButtonBounds> _siblingScratch = [];
 
     internal void Configure(Transform container, RectTransform anchorSibling, float gap)
     {
@@ -201,8 +205,11 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
         _anchorSibling = anchorSibling;
         _gap = gap;
         _lastChildCount = -1;
+        _lastAnchorX = float.NaN;
+        _lastAnchorY = float.NaN;
         _lastAnchorWidth = -1f;
         _lastSelfWidth = -1f;
+        _lastMinSiblingLeftEdge = float.NaN;
         RepositionNow();
     }
 
@@ -220,11 +227,21 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
         }
 
         int childCount = _container.childCount;
+        Vector3 anchorPos = _anchorSibling.localPosition;
         float anchorWidth = ResolveWidth(_anchorSibling);
         float selfWidth = ResolveWidth(selfRect);
+        bool isHorizontalLayout = _container.GetComponent<HorizontalLayoutGroup>() != null;
+        float minSiblingLeftEdge = isHorizontalLayout
+            ? 0f
+            : ComputeMinRightClusterLeftEdge(selfRect, _container, _anchorSibling);
         if (childCount != _lastChildCount ||
+            float.IsNaN(_lastAnchorX) ||
+            Mathf.Abs(anchorPos.x - _lastAnchorX) > 0.5f ||
+            Mathf.Abs(anchorPos.y - _lastAnchorY) > 0.5f ||
             Mathf.Abs(anchorWidth - _lastAnchorWidth) > 0.5f ||
-            Mathf.Abs(selfWidth - _lastSelfWidth) > 0.5f)
+            Mathf.Abs(selfWidth - _lastSelfWidth) > 0.5f ||
+            float.IsNaN(_lastMinSiblingLeftEdge) ||
+            Mathf.Abs(minSiblingLeftEdge - _lastMinSiblingLeftEdge) > 0.5f)
         {
             RepositionNow();
         }
@@ -243,17 +260,64 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
             return;
         }
 
+        Vector3 anchorPos = _anchorSibling.localPosition;
         _lastChildCount = _container.childCount;
+        _lastAnchorX = anchorPos.x;
+        _lastAnchorY = anchorPos.y;
         _lastAnchorWidth = ResolveWidth(_anchorSibling);
         _lastSelfWidth = ResolveWidth(selfRect);
 
         if (_container.GetComponent<HorizontalLayoutGroup>() != null)
         {
+            _lastMinSiblingLeftEdge = 0f;
             PositionInHorizontalLayout(selfRect, _anchorSibling);
             return;
         }
 
         PositionLeftOfAnchoredSiblings(selfRect, _container, _anchorSibling);
+        _lastMinSiblingLeftEdge = ComputeMinRightClusterLeftEdge(selfRect, _container, _anchorSibling);
+    }
+
+    private static float ComputeMinRightClusterLeftEdge(RectTransform selfRect, Transform container, RectTransform anchorSibling)
+    {
+        var anchorBounds = ToBounds(anchorSibling);
+        float minLeft = UiButtonPlacement.GetLocalLeftEdge(
+            anchorBounds.LocalX,
+            anchorBounds.Width,
+            anchorBounds.PivotX,
+            anchorBounds.ScaleX);
+
+        float anchorY = anchorSibling.localPosition.y;
+        float rowTolerance = Mathf.Max(ResolveHeight(anchorSibling), 24f);
+        int childCount = container.childCount;
+        for (int i = 0; i < childCount; i++)
+        {
+            Transform child = container.GetChild(i);
+            if (child == selfRect || child == anchorSibling || !IsSiblingButton(child))
+            {
+                continue;
+            }
+
+            RectTransform? sibRect = child.GetComponent<RectTransform>();
+            if (sibRect == null || Mathf.Abs(sibRect.localPosition.y - anchorY) > rowTolerance)
+            {
+                continue;
+            }
+
+            var bounds = ToBounds(sibRect);
+            if (!UiButtonPlacement.IsRightClusterSibling(bounds))
+            {
+                continue;
+            }
+
+            float leftEdge = UiButtonPlacement.GetLocalLeftEdge(bounds.LocalX, bounds.Width, bounds.PivotX, bounds.ScaleX);
+            if (leftEdge < minLeft)
+            {
+                minLeft = leftEdge;
+            }
+        }
+
+        return minLeft;
     }
 
     private static void PositionInHorizontalLayout(RectTransform selfRect, RectTransform anchorSibling)
@@ -269,7 +333,7 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
     private void PositionLeftOfAnchoredSiblings(RectTransform selfRect, Transform container, RectTransform anchorSibling)
     {
         var anchorBounds = ToBounds(anchorSibling);
-        var otherSiblings = new List<SiblingButtonBounds>(container.childCount);
+        _siblingScratch.Clear();
         float anchorY = anchorSibling.localPosition.y;
         float rowTolerance = Mathf.Max(ResolveHeight(anchorSibling), 24f);
 
@@ -289,13 +353,13 @@ public sealed class CaptionButtonRepositioner(IntPtr pointer) : MonoBehaviour(po
             RectTransform? sibRect = child.GetComponent<RectTransform>();
             if (sibRect != null && Mathf.Abs(sibRect.localPosition.y - anchorY) <= rowTolerance)
             {
-                otherSiblings.Add(ToBounds(sibRect));
+                _siblingScratch.Add(ToBounds(sibRect));
             }
         }
 
         float targetLocalX = UiButtonPlacement.ComputeLeftOfSiblingsLocalX(
             anchorBounds,
-            otherSiblings,
+            _siblingScratch,
             ResolveWidth(selfRect),
             selfRect.pivot.x,
             selfRect.localScale.x,

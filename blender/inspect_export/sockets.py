@@ -22,7 +22,8 @@ def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None =
         return 0
 
     state.socket_root_name = target_root.name
-    sockets = metadata.iter_item_sockets(target_root)
+    cmap = metadata.build_children_map()
+    sockets = metadata.iter_item_sockets(target_root, children_map=cmap)
     restored_index = 0
 
     for idx, sock in enumerate(sockets):
@@ -31,7 +32,7 @@ def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None =
         entry.display_name = metadata.format_socket_display_name(sock)
         entry.short_label = metadata.format_socket_short_label(sock)
         entry.slot_path = metadata.compute_live_slot_path(sock, target_root)
-        entry.occupied = metadata.is_socket_occupied_live(sock)
+        entry.occupied = metadata.is_socket_occupied_live(sock, children_map=cmap)
         entry.socket_type = sock.type
         if sock.name == previous_obj_name:
             restored_index = idx
@@ -102,11 +103,11 @@ def resolve_detach_target(obj: bpy.types.Object | None) -> tuple[bpy.types.Objec
         return (None, None, "no_selection")
 
     if metadata.is_mod_socket(obj):
+        if obj.type == "MESH":
+            return (None, obj, "mesh_socket")
         occupants = metadata.get_socket_direct_occupants(obj)
         if occupants:
             return (occupants[0], obj, "")
-        if obj.type == "MESH":
-            return (None, obj, "mesh_socket")
         return (None, obj, "empty_socket")
 
     visited: set[int] = set()
@@ -119,17 +120,41 @@ def resolve_detach_target(obj: bpy.types.Object | None) -> tuple[bpy.types.Objec
 
         parent = cur.parent
         if parent is not None and metadata.is_mod_socket(parent):
+            if parent.type == "MESH":
+                return (None, parent, "mesh_socket")
             return (cur, parent, "")
         cur = parent
 
     return (None, None, "not_mounted")
 
 
+def _clone_descendants_recursive(
+    orig_parent: bpy.types.Object,
+    cloned_parent: bpy.types.Object,
+    target_col: bpy.types.Collection,
+    visited: set[int],
+    children_map: dict[int, list[bpy.types.Object]],
+) -> None:
+    for orig_child in sorted(children_map.get(orig_parent.as_pointer(), ()), key=lambda o: o.name):
+        ptr = orig_child.as_pointer()
+        if ptr in visited:
+            continue
+        visited.add(ptr)
+
+        child_clone = orig_child.copy()
+        child_clone.data = orig_child.data
+        target_col.objects.link(child_clone)
+        child_clone.parent = cloned_parent
+        child_clone.matrix_parent_inverse = orig_child.matrix_parent_inverse.copy()
+        child_clone.matrix_basis = orig_child.matrix_basis.copy()
+        _clone_descendants_recursive(orig_child, child_clone, target_col, visited, children_map)
+
+
 def _clone_mesh_socket_safely(
     context: bpy.types.Context,
     socket_obj: bpy.types.Object,
 ) -> bpy.types.Object:
-    """Duplicates a MESH-typed mod_* socket as a standalone non-socket object, leaving the socket intact."""
+    """Duplicates a MESH-typed mod_* socket (and any child sub-parts) as a standalone non-socket object."""
     saved_world = metadata.compute_world_matrix(socket_obj)
     clone = socket_obj.copy()
     clone.data = socket_obj.data
@@ -161,7 +186,11 @@ def _clone_mesh_socket_safely(
     clone.parent = None
     clone.matrix_parent_inverse = Matrix.Identity(4)
     clone.matrix_world = saved_world
+
+    children_map = metadata.build_children_map()
+    _clone_descendants_recursive(socket_obj, clone, target_col, visited={socket_obj.as_pointer()}, children_map=children_map)
     context.view_layer.update()
+    metadata.invalidate_ui_cache()
     return clone
 
 
@@ -225,7 +254,19 @@ def _resolve_snap_attachment(
     state = context.scene.inspect_export
     picked = state.snap_source_object
     if picked is not None:
-        return (picked, "")
+        resolved_att, parent_sock, reason = resolve_detach_target(picked)
+        if resolved_att is not None and reason == "":
+            return (resolved_att, "")
+        if reason == "not_mounted":
+            return (picked, "")
+        if reason == "mesh_socket" and parent_sock is not None:
+            return (
+                None,
+                f"'{parent_sock.name}' is a MESH-typed mod_* socket; enable Clone Mesh Socket and detach a copy before snapping",
+            )
+        if reason == "empty_socket" and parent_sock is not None:
+            return (None, f"Cannot snap empty mod_* socket '{parent_sock.name}'")
+        return (None, f"Cannot snap '{picked.name}'")
 
     active = context.active_object
     target_root = metadata.resolve_item_root(target_socket)
@@ -251,10 +292,19 @@ def _resolve_snap_attachment(
     if len(candidates) == 1:
         cand = candidates[0]
         # If the user selected a sub-part inside a mounted attachment, climb to its attachment root
-        resolved_att, _, reason = resolve_detach_target(cand)
+        resolved_att, parent_sock, reason = resolve_detach_target(cand)
         if resolved_att is not None and reason == "":
             return (resolved_att, "")
-        return (cand, "")
+        if reason == "not_mounted":
+            return (cand, "")
+        if reason == "mesh_socket" and parent_sock is not None:
+            return (
+                None,
+                f"'{parent_sock.name}' is a MESH-typed mod_* socket; enable Clone Mesh Socket and detach a copy before snapping",
+            )
+        if reason == "empty_socket" and parent_sock is not None:
+            return (None, f"Cannot snap empty mod_* socket '{parent_sock.name}'")
+        return (None, f"Cannot snap '{cand.name}'")
 
     if len(candidates) > 1:
         return (None, "Select exactly one attachment (or assign Snap Source picker)")

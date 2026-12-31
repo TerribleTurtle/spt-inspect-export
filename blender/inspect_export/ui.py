@@ -164,7 +164,7 @@ class VIEW3D_PT_inspect_export_inspect(bpy.types.Panel):
         )
         for cat_id, label in categories:
             objs = inspection.get_cached_category_objects(active_root, cat_id)
-            hidden = bool(objs) and all(obj.hide_viewport for obj in objs)
+            hidden = bool(objs) and all(inspection.is_object_hidden(obj, context.view_layer) for obj in objs)
             icon = "HIDE_ON" if hidden else "HIDE_OFF"
             op = grid.operator(
                 "inspect_export.toggle_visibility",
@@ -218,9 +218,9 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
         scope_row.prop(state, "material_target_scope", expand=True)
 
         part_target = lookdev.resolve_material_scope_target(context, active_root)
-        target_mats = lookdev.collect_item_materials(active_root, part_only=part_target)
-        weapon_mats = [m for m in target_mats if lookdev.is_weapon_material(m)]
-        glass_mats = [m for m in target_mats if lookdev.is_glass_material(m)]
+        mat_summary = lookdev.get_cached_material_summary(active_root, part_only=part_target)
+        weapon_mats = mat_summary.weapon_mats
+        glass_mats = mat_summary.glass_mats
 
         if state.material_target_scope == "PART":
             if part_target is not None:
@@ -240,9 +240,10 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
             r_row.prop(state, "weapon_roughness_mult", text="Roughness", slider=True)
             r_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "ROUGHNESS"
 
-            s_row = sliders.row(align=True)
-            s_row.prop(state, "detail_sharpness", text="Sharpness", slider=True)
-            s_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "SHARPNESS"
+            if any(lookdev.has_normal_map_node(m) for m in weapon_mats):
+                s_row = sliders.row(align=True)
+                s_row.prop(state, "detail_sharpness", text="Sharpness", slider=True)
+                s_row.operator("inspect_export.reset_material_prop", text="", icon="LOOP_BACK").prop_id = "SHARPNESS"
 
         if glass_mats:
             mat_box.separator()
@@ -284,7 +285,7 @@ class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
         if active_root is None:
             return
 
-        empties = [s for s in metadata.iter_item_sockets(active_root) if s.type == "EMPTY"]
+        empties = metadata.get_cached_empty_sockets(active_root)
         sockets_hidden = bool(empties) and all(s.hide_viewport for s in empties)
         sock_btn_text = "Show Sockets" if sockets_hidden else "Hide Sockets"
 

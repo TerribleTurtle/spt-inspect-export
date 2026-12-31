@@ -451,7 +451,8 @@ public static class TextureChannelPacker
         bool isDepthZwrite,
         float opacityScale,
         PngCompressionMode compressionMode,
-        bool flipVertical = true)
+        bool flipVertical = true,
+        bool stripMainAlphaWhenNoSpec = false)
     {
         ArgumentNullException.ThrowIfNull(mainTex);
         ValidateRgba(mainTex.Pixels, mainTex.Width, mainTex.Height);
@@ -470,9 +471,10 @@ public static class TextureChannelPacker
         byte[] src = mainTex.Pixels;
         byte[]? mask = applyBaseTint ? tintMask?.Pixels : null;
         byte[]? alphaSrc = alphaMode != MaterialAlphaMode.Opaque ? alignedSpecAlpha?.Pixels : null;
+        bool forceOpaqueAlpha = alphaMode != MaterialAlphaMode.Opaque && alphaSrc is null && stripMainAlphaWhenNoSpec;
         int srcRowBytes = width * 4;
 
-        if (!applyBaseTint && alphaMode == MaterialAlphaMode.Opaque)
+        if (!applyBaseTint && (alphaMode == MaterialAlphaMode.Opaque || forceOpaqueAlpha))
         {
             return EncodePngRgb24FromRgba(src, width, height, compressionMode, flipVertical);
         }
@@ -482,7 +484,7 @@ public static class TextureChannelPacker
             return EncodePngRgba8Optimized(src, width, height, compressionMode, flipVertical);
         }
 
-        int bpp = alphaMode == MaterialAlphaMode.Opaque ? 3 : 4;
+        int bpp = (alphaMode == MaterialAlphaMode.Opaque || forceOpaqueAlpha) ? 3 : 4;
         byte colorType = bpp == 3 ? (byte)2 : (byte)6;
 
         return EncodePngFromScanlines(
@@ -525,6 +527,64 @@ public static class TextureChannelPacker
                             dstRow[o + 3] = EncodeUnitUnsignedToByte((dstRow[o + 3] / 255f) * opacityScale);
                         }
                     }
+                }
+            });
+    }
+
+    /// <summary>
+    /// Encodes a reticle BaseColor RGBA8 PNG from a reticle mark texture (_MarkTex).
+    /// Uses _MarkTex.a when alpha carries a silhouette; falls back to max(R, G, B) luma
+    /// when _MarkTex.a is uniformly opaque so non-reticle background pixels stay transparent (Alpha = 0).
+    /// </summary>
+    internal static byte[] EncodeReticleBaseColorPng(
+        RgbaImage markTex,
+        PngCompressionMode compressionMode,
+        bool flipVertical = true)
+    {
+        ArgumentNullException.ThrowIfNull(markTex);
+        ValidateRgba(markTex.Pixels, markTex.Width, markTex.Height);
+
+        int width = markTex.Width;
+        int height = markTex.Height;
+        byte[] src = markTex.Pixels;
+        int pixelCount = width * height;
+
+        bool hasTransparentAlpha = false;
+        for (int i = 0; i < pixelCount; i++)
+        {
+            if (src[i * 4 + 3] < 250)
+            {
+                hasTransparentAlpha = true;
+                break;
+            }
+        }
+
+        if (hasTransparentAlpha)
+        {
+            return EncodePngRgba8Optimized(src, width, height, compressionMode, flipVertical);
+        }
+
+        int srcRowBytes = width * 4;
+        return EncodePngFromScanlines(
+            width,
+            height,
+            bytesPerPixel: 4,
+            colorType: 6,
+            compressionMode,
+            (y, dstRow) =>
+            {
+                int srcY = flipVertical ? height - 1 - y : y;
+                ReadOnlySpan<byte> srcRow = src.AsSpan(srcY * srcRowBytes, srcRowBytes);
+                for (int x = 0, o = 0; x < width; x++, o += 4)
+                {
+                    byte r = srcRow[o + 0];
+                    byte g = srcRow[o + 1];
+                    byte b = srcRow[o + 2];
+                    byte mask = Math.Max(r, Math.Max(g, b));
+                    dstRow[o + 0] = r;
+                    dstRow[o + 1] = g;
+                    dstRow[o + 2] = b;
+                    dstRow[o + 3] = mask;
                 }
             });
     }

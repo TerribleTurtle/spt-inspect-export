@@ -51,7 +51,10 @@ public sealed record CapturedMaterialSnapshot(
     CapturedTextureRef? BumpTexture = null,
     CapturedTextureRef? DepthZwriteSpecTexture = null,
     CapturedTextureRef? MetallicGlossTexture = null,
-    CapturedTextureRef? EmissiveTexture = null);
+    CapturedTextureRef? EmissiveTexture = null,
+    float EmissiveStrength = 1f,
+    bool IsUnlit = false,
+    TextureUvTransform? TextureTransform = null);
 
 /// <summary>
 /// Pure-C# lookup descriptor for a non-readable Unity Mesh to be resolved from disk .bundle files
@@ -187,6 +190,28 @@ public sealed record CompiledGlbResult(
 /// </summary>
 public static class ExportSnapshotPipeline
 {
+    public static bool IsGlassOrOpticLensShader(string? shaderName)
+    {
+        if (string.IsNullOrWhiteSpace(shaderName))
+        {
+            return false;
+        }
+
+        return shaderName.Contains("Glass", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("Lens", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsUnlitShader(string? shaderName)
+    {
+        if (string.IsNullOrWhiteSpace(shaderName))
+        {
+            return false;
+        }
+
+        return shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("/Unlit", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static CompiledSceneResult CompileScene(
         CapturedSceneSnapshot snapshot,
         Func<DeferredBundleMeshQuery, DecodedMeshData?>? deferredMeshResolver = null,
@@ -488,6 +513,7 @@ public static class ExportSnapshotPipeline
                     NormalJobIndex: -1,
                     EmissiveJobIndex: -1,
                     EmissiveFactor: null,
+                    EmissiveStrength: 1f,
                     SpecularFactor: null,
                     SpecularMeanAlphaIndex: -1,
                     SpecularStrengthParam: 1f,
@@ -507,9 +533,12 @@ public static class ExportSnapshotPipeline
                     (mat.AlphaMode is MaterialAlphaMode.Mask or MaterialAlphaMode.Blend) && mat.IsEftSMap
                         ? mat.AlignedSpecAlphaTexture
                         : null;
+                bool stripMainAlphaWhenNoSpec = mat.IsEftSMap
+                    && mat.AlphaMode is MaterialAlphaMode.Mask or MaterialAlphaMode.Blend
+                    && alignedSpecAlpha is null;
 
                 var colorVec3 = new Vector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
-                string alphaTag = mat.AlphaMode == MaterialAlphaMode.Opaque
+                string alphaTag = mat.AlphaMode == MaterialAlphaMode.Opaque || stripMainAlphaWhenNoSpec
                     ? "rgb24"
                     : alignedSpecAlpha is not null
                         ? $"smapA:{alignedSpecAlpha.TextureKey}"
@@ -540,12 +569,23 @@ public static class ExportSnapshotPipeline
                         isDepthZwrite,
                         opacityScale,
                         mode,
-                        flipVertical: true));
+                        flipVertical: true,
+                        stripMainAlphaWhenNoSpec: stripMainAlphaWhenNoSpec));
 
                 if (mat.ApplyBaseTint)
                 {
                     baseColorFactor = new Vector4(1f, 1f, 1f, baseColorFactor.W);
                 }
+            }
+            else if (mat.IsReticle && mat.HasReticleMarkTexture && mat.EmissiveTexture is CapturedTextureRef reticleMarkTex)
+            {
+                string key = $"bc_reticle:{reticleMarkTex.TextureKey}:{reticleMarkTex.Image.Width}x{reticleMarkTex.Image.Height}";
+                baseColorJobIdx = RegisterPngJob(key, mode =>
+                    TextureChannelPacker.EncodeReticleBaseColorPng(
+                        reticleMarkTex.Image,
+                        mode,
+                        flipVertical: true));
+                baseColorFactor = new Vector4(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z, 1f);
             }
             else if (mat.ApplyBaseTint)
             {
@@ -557,7 +597,7 @@ public static class ExportSnapshotPipeline
             }
 
             int normalJobIdx = -1;
-            if (mat.BumpTexture is CapturedTextureRef bumpTex)
+            if (!mat.IsUnlit && mat.BumpTexture is CapturedTextureRef bumpTex)
             {
                 string key = $"norm_rgb24:{bumpTex.TextureKey}:{bumpTex.Image.Width}x{bumpTex.Image.Height}";
                 normalJobIdx = RegisterPngJob(key, mode =>
@@ -575,11 +615,17 @@ public static class ExportSnapshotPipeline
             float? transmissionFactor = null;
             float? indexOfRefraction = null;
 
-            if (mat.IsGlassOrOptic || mat.IsReticle)
+            if (mat.IsUnlit)
+            {
+                metallicFactor = 0f;
+                roughnessFactor = 1f;
+                specularColorFactor = null;
+            }
+            else if (mat.IsGlassOrOptic)
             {
                 metallicFactor = 0f;
                 roughnessFactor = 0.05f;
-                transmissionFactor = mat.IsReticle ? 0.95f : 0.92f;
+                transmissionFactor = 0.92f;
                 indexOfRefraction = 1.52f;
                 specularFactor = 0.85f;
 
@@ -588,17 +634,27 @@ public static class ExportSnapshotPipeline
                     specularColorFactor = mat.ReflectColorLinear ?? Vector3.One;
                 }
 
+                // Physical transmission keeps Alpha = 1.0 so Fresnel reflections are not attenuated.
                 if (mat.MainTexture is null)
                 {
-                    float targetAlpha = mat.IsReticle ? 0.05f : (baseColorFactor.W > 0.9f ? 0.15f : baseColorFactor.W);
-                    baseColorFactor = new Vector4(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z, targetAlpha);
+                    baseColorFactor = new Vector4(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z, 1f);
                 }
+            }
+            else if (mat.IsReticle)
+            {
+                // Reticles are emissive masked planes: no Transmission/IOR so they never refract or fail in EEVEE.
+                metallicFactor = 0f;
+                roughnessFactor = 0.5f;
+                transmissionFactor = null;
+                indexOfRefraction = null;
+                specularFactor = 0f;
+                specularColorFactor = null;
             }
             else if (mat.IsDepthZwrite)
             {
+                // Windowed magazines: solid opaque polymer stays opaque (no uniform transmissionFactor),
+                // while _MainTex.a * _OpacityScale + Blend drives the translucent smoke window.
                 metallicFactor = 0f;
-                transmissionFactor = 0.85f;
-                indexOfRefraction = 1.5f;
 
                 if (mat.DepthZwriteSpecTexture is CapturedTextureRef specTex)
                 {
@@ -679,16 +735,19 @@ public static class ExportSnapshotPipeline
                 roughnessFactor = Math.Clamp(mat.FallbackRoughness, 0f, 1f);
             }
 
-            Vector3? emissiveFactor = mat.EmissiveFactor;
+            Vector3? emissiveFactor = mat.IsUnlit ? null : mat.EmissiveFactor;
+            float emissiveStrength = float.IsFinite(mat.EmissiveStrength) && mat.EmissiveStrength > 0f
+                ? mat.EmissiveStrength
+                : 1f;
             bool usedReticleColorFallback = false;
-            if (mat.HasReticleMarkTexture && (emissiveFactor is null || emissiveFactor == Vector3.Zero))
+            if (!mat.IsUnlit && mat.HasReticleMarkTexture && (emissiveFactor is null || emissiveFactor == Vector3.Zero))
             {
                 emissiveFactor = new Vector3(baseColorFactor.X, baseColorFactor.Y, baseColorFactor.Z);
                 usedReticleColorFallback = true;
             }
 
             int emissiveJobIdx = -1;
-            bool emissionActive = emissiveFactor is Vector3 ef ? ef != Vector3.Zero : mat.EmissiveTexture is not null;
+            bool emissionActive = !mat.IsUnlit && (emissiveFactor is Vector3 ef ? ef != Vector3.Zero : mat.EmissiveTexture is not null);
             if (emissionActive && mat.EmissiveTexture is CapturedTextureRef emTex)
             {
                 string key = $"em_rgb24:{emTex.TextureKey}:{emTex.Image.Width}x{emTex.Image.Height}";
@@ -702,6 +761,11 @@ public static class ExportSnapshotPipeline
                 emissiveFactor = null;
             }
 
+            if (mat.IsReticle && emissionActive)
+            {
+                emissiveStrength = MathF.Max(emissiveStrength, 1.5f);
+            }
+
             plans[i] = new MaterialCompilePlan(
                 Snapshot: mat,
                 BaseColorFactor: baseColorFactor,
@@ -712,6 +776,7 @@ public static class ExportSnapshotPipeline
                 NormalJobIndex: normalJobIdx,
                 EmissiveJobIndex: emissiveJobIdx,
                 EmissiveFactor: emissiveFactor,
+                EmissiveStrength: emissiveStrength,
                 SpecularFactor: specularFactor,
                 SpecularMeanAlphaIndex: specularMeanAlphaIdx,
                 SpecularStrengthParam: specularStrengthParam,
@@ -780,14 +845,17 @@ public static class ExportSnapshotPipeline
                 BaseColorPng: plan.BaseColorJobIndex >= 0 ? encodedPngs[plan.BaseColorJobIndex] : null,
                 MetallicRoughnessPng: plan.MetallicRoughnessJobIndex >= 0 ? encodedPngs[plan.MetallicRoughnessJobIndex] : null,
                 NormalPng: plan.NormalJobIndex >= 0 ? encodedPngs[plan.NormalJobIndex] : null,
-                NormalScale: float.IsFinite(mat.NormalScale) && mat.NormalScale > 0f ? mat.NormalScale : 1f,
+                NormalScale: float.IsFinite(mat.NormalScale) && mat.NormalScale >= 0f ? mat.NormalScale : 1f,
                 EmissivePng: plan.EmissiveJobIndex >= 0 ? encodedPngs[plan.EmissiveJobIndex] : null,
                 EmissiveFactor: plan.EmissiveFactor,
                 Extras: mat.Extras,
                 SpecularFactor: resolvedSpecFactor,
                 SpecularColorFactor: plan.SpecularColorFactor,
                 TransmissionFactor: plan.TransmissionFactor,
-                IndexOfRefraction: plan.IndexOfRefraction);
+                IndexOfRefraction: plan.IndexOfRefraction,
+                EmissiveStrength: plan.EmissiveStrength,
+                IsUnlit: mat.IsUnlit,
+                TextureTransform: mat.TextureTransform);
         }
 
         return (result, pngJobs.Count, pngCacheHits);
@@ -862,6 +930,7 @@ public static class ExportSnapshotPipeline
         int NormalJobIndex,
         int EmissiveJobIndex,
         Vector3? EmissiveFactor,
+        float EmissiveStrength,
         float? SpecularFactor,
         int SpecularMeanAlphaIndex,
         float SpecularStrengthParam,

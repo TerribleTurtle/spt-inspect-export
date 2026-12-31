@@ -874,6 +874,420 @@ def test_strip_vertex_color_multipliers() -> None:
     assert importer.strip_vertex_color_multipliers([mesh_obj]) == 0
 
 
+def test_wave_3_hardening_regressions(g3_glb: Path, ak_glb: Path) -> None:
+    """Covers Wave 3 UX/shading/socket/visibility fixes without touching legacy assertions."""
+    reset_scene()
+    col = bpy.context.scene.collection
+
+    # 1. Windows Known Folder default_export_dir returns a valid InspectExport path cleanly
+    export_dir = importer.default_export_dir()
+    assert export_dir.endswith("InspectExport")
+
+    # 2. Smart COLOR_0 stripping: preserve non-black COLOR_0, strip uniform near-black COLOR_0
+    def _build_vcol_mat_and_mesh(name: str, rgba: tuple[float, float, float, float]) -> tuple[bpy.types.Object, bpy.types.Material]:
+        mat = bpy.data.materials.new(f"{name}_mat")
+        tree = lookdev._ensure_node_tree(mat)
+        assert tree is not None
+        bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        tex = tree.nodes.new("ShaderNodeTexImage")
+        attr = tree.nodes.new("ShaderNodeAttribute")
+        attr.attribute_name = "COLOR_0"
+        mix = tree.nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        rgba_in = [inp for inp in mix.inputs if inp.type == "RGBA"]
+        rgba_out = [out for out in mix.outputs if out.type == "RGBA"][0]
+        tree.links.new(tex.outputs["Color"], rgba_in[0])
+        tree.links.new(attr.outputs["Color"], rgba_in[1])
+        tree.links.new(rgba_out, bsdf.inputs["Base Color"])
+
+        obj = _create_box_mesh_object(name, size=0.1, loc=Vector((0.0, 0.0, 0.0)), mat=mat)
+        col.objects.link(obj)
+        color_attr = obj.data.color_attributes.new(name="COLOR_0", type="FLOAT_COLOR", domain="CORNER")
+        for elem in color_attr.data:
+            elem.color = rgba
+        return obj, mat
+
+    colored_obj, colored_mat = _build_vcol_mat_and_mesh("custom_vcol_mesh", (0.8, 0.25, 0.1, 1.0))
+    black_obj, black_mat = _build_vcol_mat_and_mesh("uniform_black_mesh", (0.0, 0.0, 0.0, 1.0))
+    stripped = importer.strip_vertex_color_multipliers([colored_obj, black_obj])
+    assert stripped == 1, f"Expected only uniform-black COLOR_0 to be stripped, got {stripped}"
+    assert any(n.type == "ATTRIBUTE" for n in colored_mat.node_tree.nodes), "Non-black COLOR_0 must be preserved"
+    assert not any(n.type == "ATTRIBUTE" for n in black_mat.node_tree.nodes), "Uniform-black COLOR_0 must be stripped"
+
+    # 3. EEVEE raytraced glass on import + 1080p EEVEE preset
+    reset_scene()
+    g3_root = importer.import_glb_file(bpy.context, str(g3_glb), use_item_collection=True, show_sockets=False)
+    g3_col = g3_root.users_collection[0]
+    glass_mat = next(m for m in bpy.data.materials if metadata.strip_blender_dup_suffix(m.name) == "g3_optic_glass_mat")
+    if hasattr(glass_mat, "use_raytrace_refraction"):
+        assert glass_mat.use_raytrace_refraction is True
+    lookdev.apply_render_preset(bpy.context, "FAST_PREVIEW")
+    if hasattr(bpy.context.scene.eevee, "use_raytracing"):
+        assert bpy.context.scene.eevee.use_raytracing is True
+
+    # 4. Detail Sharpness with non-normal-mapped first weapon material must NOT snap back to 1.0
+    no_nm_mat = bpy.data.materials.new("aaa_first_no_nm_mat")
+    no_nm_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "p0/Reflective/Bumped Specular SMap", "renderQueue": 2000}
+    lookdev._ensure_node_tree(no_nm_mat)
+    first_part = _create_box_mesh_object("aaa_first_weapon_part", size=0.05, loc=Vector((0.0, 0.0, 0.0)), mat=no_nm_mat)
+    g3_col.objects.link(first_part)
+    first_part.parent = g3_root
+    bpy.context.view_layer.objects.active = g3_root
+    bpy.context.scene.inspect_export.material_target_scope = "ITEM"
+    bpy.context.scene.inspect_export.detail_sharpness = 1.75
+    assert abs(bpy.context.scene.inspect_export.detail_sharpness - 1.75) < 1e-5, (
+        f"Detail Sharpness snapped back when first material lacked Normal Map: {bpy.context.scene.inspect_export.detail_sharpness}"
+    )
+    lookdev.reset_item_materials(g3_root)
+
+    # 5. Linked-alpha Glass Opacity reads 1.0 baseline (not 0.15) & unlinked glass reads live BSDF default
+    linked_glass_mat = bpy.data.materials.new("aaa_linked_alpha_glass")
+    linked_glass_mat["inspectExport"] = {"schemaVersion": 1, "shaderName": "Transparent/DepthZwriteDithered", "renderQueue": 3000}
+    ltree = lookdev._ensure_node_tree(linked_glass_mat)
+    assert ltree is not None
+    lbsdf = next(n for n in ltree.nodes if n.type == "BSDF_PRINCIPLED")
+    ltex = ltree.nodes.new("ShaderNodeTexImage")
+    ltree.links.new(ltex.outputs["Alpha"], lbsdf.inputs["Alpha"])
+    linked_glass_obj = _create_box_mesh_object("aaa_linked_glass_obj", size=0.04, loc=Vector((0.0, 0.0, 0.0)), mat=linked_glass_mat)
+    g3_col.objects.link(linked_glass_obj)
+    linked_glass_obj.parent = g3_root
+    bpy.context.scene.inspect_export.material_target_scope = "PART"
+    metadata.select_only_object(bpy.context, linked_glass_obj)
+    assert abs(bpy.context.scene.inspect_export.glass_opacity - 1.0) < 1e-6, (
+        f"Linked Alpha glass must report 1.0 multiplier baseline, got {bpy.context.scene.inspect_export.glass_opacity}"
+    )
+
+    unlinked_glass_obj = next(
+        o for o in metadata.iter_subtree(g3_root)
+        if any(s.material == glass_mat for s in o.material_slots)
+    )
+    metadata.select_only_object(bpy.context, unlinked_glass_obj)
+    g_bsdf = next(n for n in glass_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    g_bsdf.inputs["Alpha"].default_value = 0.72
+    assert abs(bpy.context.scene.inspect_export.glass_opacity - 0.72) < 1e-5
+    bpy.context.scene.inspect_export.material_target_scope = "ITEM"
+
+    # 6. Frame Camera re-syncs studio backdrop without resetting custom light energy
+    lookdev.setup_studio(bpy.context, g3_root)
+    key_light = lookdev._find_studio_object("key_light")
+    backdrop = lookdev._find_studio_object("backdrop")
+    assert key_light is not None and backdrop is not None
+    key_light.data.energy = 777.0
+    g3_root.location = Vector((3.0, -2.0, 1.5))
+    bpy.context.view_layer.update()
+    metadata.select_only_object(bpy.context, g3_root)
+    res_frame = bpy.ops.inspect_export.frame_active_item()
+    assert "FINISHED" in res_frame
+    assert abs(key_light.data.energy - 777.0) < 1e-5, "Frame Camera must not overwrite user-tuned light energy"
+    moved_bounds = metadata.compute_subtree_world_aabb(g3_root)
+    assert moved_bounds is not None
+    moved_center = (moved_bounds[0] + moved_bounds[1]) * 0.5
+    assert abs(backdrop.location.x - moved_center.x) < 1e-4 and abs(backdrop.location.y - moved_center.y) < 1e-4
+    g3_root.location = Vector((0.0, 0.0, 0.0))
+    bpy.context.view_layer.update()
+
+    # 7. Non-destructive Cycles GPU preference handling (preserves existing user compute_device_type & device .use)
+    class _FakeDev:
+        def __init__(self, dev_type: str, use: bool) -> None:
+            self.type = dev_type
+            self.use = use
+
+    class _FakeCyclesPrefs:
+        def __init__(self) -> None:
+            self.compute_device_type = "CUDA"
+            self.devices = [_FakeDev("CUDA", True), _FakeDev("CUDA", False), _FakeDev("CPU", False)]
+            self.refreshed = False
+
+        def refresh_devices(self) -> None:
+            self.refreshed = True
+
+    class _FakeAddon:
+        def __init__(self, prefs: object) -> None:
+            self.preferences = prefs
+
+    class _FakePrefsRoot:
+        def __init__(self, prefs: object) -> None:
+            self.addons = {"cycles": _FakeAddon(prefs)}
+
+    class _FakeCtx:
+        def __init__(self, prefs: object) -> None:
+            self.preferences = _FakePrefsRoot(prefs)
+
+    fake_cp = _FakeCyclesPrefs()
+    chosen_backend = lookdev._configure_cycles_gpu_if_available(_FakeCtx(fake_cp))
+    assert chosen_backend == "CUDA" and fake_cp.refreshed is True
+    assert fake_cp.devices[0].use is True and fake_cp.devices[1].use is False, (
+        "Must preserve user's per-device GPU toggle instead of overwriting all devices"
+    )
+
+    # 8. MESH-typed mod_* socket with child sub-part: Explode, direct & child Detach, recursive clone transforms
+    mag_sock = next(s for s in metadata.iter_item_sockets(g3_root) if metadata.strip_blender_dup_suffix(s.name) == "mod_magazine")
+    assert mag_sock.type == "MESH"
+    mag_latch = _create_box_mesh_object("mag_floorplate_subpart", size=0.03, loc=Vector((0.02, -0.01, -0.04)))
+    g3_col.objects.link(mag_latch)
+    mag_latch.parent = mag_sock
+    mag_latch.matrix_parent_inverse = Matrix.Translation(Vector((0.005, 0.0, 0.0)))
+    bpy.context.view_layer.update()
+
+    # Explode must move mag_sock itself (carrying mag_latch rigidly, preserving relative transform!)
+    targets = inspection._collect_explodable_targets(g3_root)
+    assert mag_sock in targets and mag_latch not in targets
+    rel_before = mag_sock.matrix_world.inverted() @ mag_latch.matrix_world
+    inspection.set_item_explode_factor(bpy.context, g3_root, 0.75)
+    rel_after = mag_sock.matrix_world.inverted() @ mag_latch.matrix_world
+    assert_matrices_close("MESH socket child relative pose during explode", rel_before, rel_after, tol=1e-5)
+    inspection.reset_item_explode(g3_root, context=bpy.context)
+
+    # Direct AND child-click detach must both resolve ("mesh_socket") so clicking child cannot rip it off
+    att_d, sock_d, rsn_d = sockets.resolve_detach_target(mag_sock)
+    assert att_d is None and sock_d == mag_sock and rsn_d == "mesh_socket"
+    att_c, sock_c, rsn_c = sockets.resolve_detach_target(mag_latch)
+    assert att_c is None and sock_c == mag_sock and rsn_c == "mesh_socket"
+    assert sockets.detach_attachment(bpy.context, mag_latch, clone_mesh_socket=False)[0] is None
+    assert mag_latch.parent == mag_sock
+
+    # Clone Mesh Socket recursively clones mag_latch with exact world matrix & linked collection
+    orig_latch_world = metadata.compute_world_matrix(mag_latch)
+    cloned_mag, _ = sockets.detach_attachment(bpy.context, mag_latch, clone_mesh_socket=True)
+    assert cloned_mag is not None and len(cloned_mag.children) == 1
+    cloned_latch = cloned_mag.children[0]
+    assert cloned_latch.users_collection[0] == g3_col
+    assert_matrices_close("recursively cloned MESH socket child world", orig_latch_world, cloned_latch.matrix_world, tol=1e-5)
+
+    # 9. Snap Attachment -> Part picker climbs mounted sub-parts AND preserves standalone fallback
+    sight_mesh = next(o for o in metadata.iter_subtree(g3_root) if metadata.strip_blender_dup_suffix(o.name) == "sight_rear_g3_drum")
+    sight_sub = _create_box_mesh_object("sight_screw_sub", size=0.01, loc=Vector((0.0, 0.0, 0.01)))
+    g3_col.objects.link(sight_sub)
+    sight_sub.parent = sight_mesh
+    bpy.context.view_layer.update()
+
+    empty_sock = next(s for s in metadata.iter_item_sockets(g3_root) if s.type == "EMPTY" and not metadata.is_socket_occupied_live(s))
+    bpy.context.scene.inspect_export.snap_source_object = sight_sub
+    picked_att, err = sockets._resolve_snap_attachment(bpy.context, empty_sock)
+    assert picked_att == sight_mesh and err == "", f"Picker must climb sub-part to attachment root, got {picked_att}"
+
+    bpy.context.scene.inspect_export.snap_source_object = cloned_mag
+    picked_standalone, err = sockets._resolve_snap_attachment(bpy.context, empty_sock)
+    assert picked_standalone == cloned_mag and err == ""
+
+    # Picker must REJECT child sub-part of a MESH-typed socket (cannot rip child off MESH socket!)
+    bpy.context.scene.inspect_export.snap_source_object = mag_latch
+    rejected_mesh_child, err_mesh_child = sockets._resolve_snap_attachment(bpy.context, empty_sock)
+    assert rejected_mesh_child is None and "MESH-typed" in err_mesh_child
+    bpy.context.scene.inspect_export.snap_source_object = None
+
+    # Glass shader classification symmetry with C# Wave 2 (ScopeLens/Lens -> glass, OpticSight/Collimator -> reticle)
+    assert inspection.is_glass_shader("CW FX/BackLens") is True
+    assert inspection.is_glass_shader("Custom/ScopeLens") is True
+    assert inspection.is_glass_shader("Custom/CollimatorLens") is False
+
+    # 10. H-key ViewLayer hide_set recovery + excluded collection safety guard
+    sight_mesh.hide_set(True)
+    assert inspection.is_object_hidden(sight_mesh, bpy.context.view_layer) is True
+    vis, _ = inspection.set_category_visibility(g3_root, "GLASS", action="TOGGLE", view_layer=bpy.context.view_layer)
+    assert vis is True and sight_mesh.hide_get() is False, "First toggle click must unhide H-key hidden glass"
+    sight_mesh.hide_set(True)
+    inspection.show_all_meshes(g3_root, view_layer=bpy.context.view_layer)
+    assert sight_mesh.hide_get() is False, "show_all_meshes must unhide H-key hidden meshes"
+
+    g3_layer_col = next(lc for lc in bpy.context.view_layer.layer_collection.children if lc.collection == g3_col)
+    g3_layer_col.exclude = True
+    bpy.context.view_layer.update()
+    try:
+        # Must not raise RuntimeError on excluded collection objects
+        inspection.show_all_meshes(g3_root, view_layer=bpy.context.view_layer)
+        inspection.set_category_visibility(g3_root, "GLASS", action="TOGGLE", view_layer=bpy.context.view_layer)
+    finally:
+        g3_layer_col.exclude = False
+        bpy.context.view_layer.update()
+
+    # 11. Turntable-parented weapon root stays discoverable while socket-nested weapon stays excluded
+    ak_root = importer.import_glb_file(bpy.context, str(ak_glb), use_item_collection=True, show_sockets=False)
+    turntable = bpy.data.objects.new("Turntable_Empty", None)
+    bpy.context.scene.collection.objects.link(turntable)
+    g3_root.parent = turntable
+    bpy.context.view_layer.update()
+    roots = metadata.list_scene_item_roots(bpy.context)
+    assert g3_root in roots and ak_root in roots, f"Turntable-parented root must be listed: {roots}"
+
+    # Nesting ak_root inside a mod_* socket excludes it from top-level item roots
+    ak_root.parent = empty_sock
+    bpy.context.view_layer.update()
+    roots_nested = metadata.list_scene_item_roots(bpy.context)
+    assert g3_root in roots_nested and ak_root not in roots_nested, (
+        f"Socket-nested item must be excluded from top-level roots: {roots_nested}"
+    )
+
+
+def test_ui_performance_and_cache_invalidation() -> None:
+    """Reproduces the 0.2.0 sidebar UI hover + object-move FPS drop and guards cache invalidation."""
+    reset_scene()
+    scene = bpy.context.scene
+
+    # Build a realistic scene: 1 weapon (~151 objects, 15 weapon mats, 3 glass mats) + 1,000 unrelated scene props
+    col = bpy.data.collections.new("perf_weapon")
+    scene.collection.children.link(col)
+
+    root = bpy.data.objects.new("perf_weapon_m4a1", None)
+    root["inspectExport"] = {"schemaVersion": 1, "slotId": "", "slotPath": "root"}
+    col.objects.link(root)
+
+    weapon_mats: list[bpy.types.Material] = []
+    for i in range(15):
+        m = bpy.data.materials.new(f"perf_weapon_mat_{i}")
+        m["inspectExport"] = {"schemaVersion": 1, "shaderName": "p0/Reflective/Bumped Specular SMap"}
+        tree = lookdev._ensure_node_tree(m)
+        assert tree is not None
+        bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        nm = tree.nodes.new("ShaderNodeNormalMap")
+        tree.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+        weapon_mats.append(m)
+
+    glass_mats: list[bpy.types.Material] = []
+    for i in range(3):
+        m = bpy.data.materials.new(f"perf_glass_mat_{i}")
+        m["inspectExport"] = {"schemaVersion": 1, "shaderName": "Custom/OpticGlass"}
+        lookdev._ensure_node_tree(m)
+        glass_mats.append(m)
+
+    base_mesh = bpy.data.meshes.new("perf_part_mesh")
+    base_mesh.from_pydata([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)], [], [(0, 1, 2)])
+    base_mesh.materials.append(weapon_mats[0])
+
+    for i in range(50):
+        sock = bpy.data.objects.new(f"mod_slot_{i:02d}", None)
+        sock["inspectExport"] = {"schemaVersion": 1, "slotId": f"mod_slot_{i:02d}"}
+        col.objects.link(sock)
+        sock.parent = root
+        for j in range(2):
+            md = base_mesh.copy()
+            md.materials[0] = glass_mats[i % 3] if (i < 3 and j == 1) else weapon_mats[(i + j) % len(weapon_mats)]
+            part = bpy.data.objects.new(f"perf_part_{i:02d}_{j}", md)
+            col.objects.link(part)
+            part.parent = sock
+
+    bg_col = bpy.data.collections.new("perf_scene_props")
+    scene.collection.children.link(bg_col)
+    moved_prop = bpy.data.objects.new("perf_moved_prop", None)
+    bg_col.objects.link(moved_prop)
+    for i in range(999):
+        o = bpy.data.objects.new(f"perf_bg_prop_{i:04d}", None)
+        bg_col.objects.link(o)
+
+    bpy.context.view_layer.update()
+    metadata.remember_active_item(bpy.context, root)
+    metadata.select_only_object(bpy.context, moved_prop)
+    bpy.context.view_layer.update()
+
+    # 1. Single-pass iter_subtree must be O(N), not O(K * N)
+    t0 = time.perf_counter()
+    subtree_objs = list(metadata.iter_subtree(root))
+    subtree_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(subtree_objs) == 151
+    assert subtree_ms < 8.0, f"iter_subtree(root) too slow ({subtree_ms:.2f} ms); likely still O(K*N) via .children"
+
+    def _simulate_sidebar_frame() -> None:
+        # Panel 1: Item & Import
+        r = metadata.resolve_active_item_root(bpy.context)
+        assert r == root
+        _ = metadata.list_scene_item_roots(bpy.context)
+        _ = bpy.ops.inspect_export.select_item_root.poll()
+        # Panel 2: Explode & Visibility
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_inspect.poll(bpy.context) is True
+        _ = scene.inspect_export.explode_factor
+        _ = bpy.ops.inspect_export.reset_explode.poll()
+        for cat_id in ("BASE_INTERNALS", "ATTACHMENTS", "GLASS", "RETICLES"):
+            objs = inspection.get_cached_category_objects(r, cat_id)
+            _ = bool(objs) and all(inspection.is_object_hidden(o, bpy.context.view_layer) for o in objs)
+        _ = bpy.ops.inspect_export.show_all_meshes.poll()
+        # Panel 3: Studio & Materials
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_lookdev.poll(bpy.context) is True
+        _ = bpy.ops.inspect_export.frame_active_item.poll()
+        part = lookdev.resolve_material_scope_target(bpy.context, r)
+        summary = lookdev.get_cached_material_summary(r, part_only=part)
+        wm = summary.weapon_mats
+        gm = summary.glass_mats
+        if wm:
+            _ = scene.inspect_export.weapon_roughness_mult
+            if any(lookdev.has_normal_map_node(m) for m in wm):
+                _ = scene.inspect_export.detail_sharpness
+        if gm:
+            _ = scene.inspect_export.glass_transmission
+            _ = scene.inspect_export.glass_opacity
+        _ = bpy.ops.inspect_export.reset_materials.poll()
+        # Panel 4: Sockets & Kitbash
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_sockets.poll(bpy.context) is True
+        empties = metadata.get_cached_empty_sockets(r)
+        _ = bool(empties) and all(s.hide_viewport for s in empties)
+
+    # Warm up once (simulates panel already open on screen)
+    _simulate_sidebar_frame()
+    gen_warm = metadata._CACHE_GENERATION
+
+    # 2. Cursor hover over UI (20 redraws) must stay well under 2.0 ms/frame with zero cache churn
+    t_hover = time.perf_counter()
+    for _ in range(20):
+        _simulate_sidebar_frame()
+    hover_ms = (time.perf_counter() - t_hover) / 20.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Sidebar hover redraws must not invalidate UI cache"
+    assert hover_ms < 2.0, f"Sidebar redraw on hover too slow: {hover_ms:.2f} ms/frame (expected < 2.0 ms)"
+
+    # 3. Moving an unrelated scene object (20 drag frames + view_layer.update) must keep cache warm & fast!
+    t_drag = time.perf_counter()
+    for i in range(20):
+        moved_prop.location.x = float(i) * 0.05
+        bpy.context.view_layer.update()
+        _simulate_sidebar_frame()
+    drag_ms = (time.perf_counter() - t_drag) / 20.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Moving an unrelated scene object must not invalidate UI cache"
+    assert drag_ms < 3.0, f"Sidebar redraw while moving scene object too slow: {drag_ms:.2f} ms/frame (expected < 3.0 ms)"
+
+    # 4. Moving the weapon root itself (151 objects transforming) must also keep cache warm!
+    t_root_drag = time.perf_counter()
+    for i in range(10):
+        root.location.z = float(i) * 0.02
+        bpy.context.view_layer.update()
+        _simulate_sidebar_frame()
+    root_drag_ms = (time.perf_counter() - t_root_drag) / 10.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Moving the weapon root must not invalidate UI cache"
+    assert root_drag_ms < 4.0, f"Sidebar redraw while moving weapon root too slow: {root_drag_ms:.2f} ms/frame"
+
+    # 5. Structural mutations MUST invalidate caches immediately
+    # 5a. Adding a new root item appears in list_scene_item_roots
+    root2 = bpy.data.objects.new("perf_weapon_ak", None)
+    root2["inspectExport"] = {"schemaVersion": 1, "slotId": "", "slotPath": "root"}
+    col.objects.link(root2)
+    bpy.context.view_layer.update()
+    assert metadata._CACHE_GENERATION > gen_warm, "Adding an object must invalidate UI cache"
+    assert root2 in metadata.list_scene_item_roots(bpy.context)
+
+    # 5b. Reparenting root2 inside a mod_* socket removes it from top-level roots
+    gen_before_reparent = metadata._CACHE_GENERATION
+    first_sock = bpy.data.objects["mod_slot_00"]
+    root2.parent = first_sock
+    bpy.context.view_layer.update()
+    assert metadata._CACHE_GENERATION > gen_before_reparent, "Reparenting must invalidate UI cache"
+    assert root2 not in metadata.list_scene_item_roots(bpy.context)
+
+    # 5c. Removing a socket updates cached empty sockets & attachment counts
+    removed_sock = bpy.data.objects["mod_slot_49"]
+    bpy.data.objects.remove(removed_sock, do_unlink=True)
+    bpy.context.view_layer.update()
+    assert len(metadata.get_cached_empty_sockets(root)) == 49
+
+    # 5d. Material tweaks & reset update reset_materials.poll() live
+    assert bpy.ops.inspect_export.reset_materials.poll() is False
+    lookdev.apply_weapon_roughness(root, 0.7)
+    assert bpy.ops.inspect_export.reset_materials.poll() is True
+    lookdev.reset_item_materials(root)
+    assert bpy.ops.inspect_export.reset_materials.poll() is False
+
+    # 5e. Orphan (unlinked) object must not crash is_object_hidden
+    orphan = bpy.data.objects.new("perf_orphan_obj", None)
+    assert inspection.is_object_hidden(orphan, bpy.context.view_layer) is False
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -892,6 +1306,8 @@ def main() -> int:
                 ("wave_2_4_studio_idempotency_and_analytical_framing", lambda: test_wave_2_4_studio_idempotency_and_analytical_framing(g3_glb)),
                 ("wave_2_4_reversible_material_helpers", lambda: test_wave_2_4_reversible_material_helpers(g3_glb)),
                 ("strip_vertex_color_multipliers", lambda: test_strip_vertex_color_multipliers()),
+                ("wave_3_hardening_regressions", lambda: test_wave_3_hardening_regressions(g3_glb, ak_glb)),
+                ("ui_performance_and_cache_invalidation", lambda: test_ui_performance_and_cache_invalidation()),
             ]
             for name, fn in tests:
                 fn()

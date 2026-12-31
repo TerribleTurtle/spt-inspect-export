@@ -9,6 +9,7 @@ internal static class ExportConfig
     private static readonly Guid FolderIdDownloads = new("374DE290-123F-4565-9164-39C4925E467B");
 
     public static ConfigEntry<string> ExportDirectory { get; private set; } = null!;
+    public static ConfigEntry<ExportProfile> ExportProfile { get; private set; } = null!;
     public static ConfigEntry<bool> IncludeEmptySockets { get; private set; } = null!;
     public static ConfigEntry<bool> OverwriteExisting { get; private set; } = null!;
     public static ConfigEntry<PngCompressionMode> TextureCompression { get; private set; } = null!;
@@ -20,6 +21,12 @@ internal static class ExportConfig
             "Export Directory",
             ResolveDefaultExportDirectory(),
             "Directory where exported .glb files are saved.");
+
+        ExportProfile = config.Bind(
+            "Export",
+            "Export Profile",
+            Core.ExportProfile.BlenderStudio,
+            "BlenderStudio (recommended): centers at origin (recording originOffset), flattens boilerplate wrappers, groups attachment sub-parts, and strips uniform-black vertex colors. PreserveUnityLayout: keeps Unity (0,0,0) mounting pivot, original hierarchy, and vertex colors.");
 
         IncludeEmptySockets = config.Bind(
             "Export",

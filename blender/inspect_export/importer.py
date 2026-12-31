@@ -1,5 +1,9 @@
 """Quick GLB importer, export folder scanner, per-item Collections, and EMPTY socket styling."""
 
+import array
+import ctypes
+import sys
+import uuid
 from pathlib import Path
 
 import bpy
@@ -11,8 +15,43 @@ from . import metadata
 SOCKET_EMPTY_DISPLAY_TYPE = "PLAIN_AXES"
 SOCKET_EMPTY_DISPLAY_SIZE = 0.015
 
+_FOLDERID_DOWNLOADS_BYTES = uuid.UUID("374DE290-123F-4565-9164-39C4925E467B").bytes_le
+
+
+def _get_windows_downloads_dir() -> Path | None:
+    """Queries Windows Known Folder FOLDERID_Downloads via SHGetKnownFolderPath."""
+    if sys.platform != "win32":
+        return None
+
+    out_path = ctypes.c_void_p()
+    ole32 = None
+    try:
+        shell32 = ctypes.WinDLL("shell32")
+        ole32 = ctypes.WinDLL("ole32")
+        sh_get = shell32.SHGetKnownFolderPath
+        sh_get.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        sh_get.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        guid_buf = ctypes.create_string_buffer(_FOLDERID_DOWNLOADS_BYTES, 16)
+        hr = sh_get(ctypes.byref(guid_buf), 0, None, ctypes.byref(out_path))
+        if hr == 0 and out_path.value:
+            resolved = ctypes.wstring_at(out_path.value)
+            if resolved:
+                return Path(resolved)
+    except (OSError, AttributeError, ValueError):
+        return None
+    finally:
+        if out_path.value and ole32 is not None:
+            ole32.CoTaskMemFree(out_path)
+    return None
+
 
 def default_export_dir() -> str:
+    downloads = _get_windows_downloads_dir()
+    if downloads is not None:
+        return str(downloads / "InspectExport")
     return str(Path.home() / "Downloads" / "InspectExport")
 
 
@@ -102,15 +141,146 @@ def _node_has_outgoing_links(node: bpy.types.Node) -> bool:
     return any(bool(out.links) for out in node.outputs)
 
 
-def strip_vertex_color_multipliers(objects: list[bpy.types.Object]) -> int:
-    """Bypasses glTF COLOR_0 Attribute -> Mix (Multiply) nodes on Principled BSDF Base Color.
+def _get_vertex_color_attr_name(node: bpy.types.Node) -> str:
+    if node.type == "ATTRIBUTE":
+        return str(getattr(node, "attribute_name", "") or "COLOR_0")
+    if node.type == "VERTEX_COLOR":
+        return str(getattr(node, "layer_name", "") or "COLOR_0")
+    return "COLOR_0"
 
-    Some Unity/EFT weapon meshes carry black (0, 0, 0) vertex colors ignored by game shaders;
-    Blender's glTF importer multiplies Base Color by COLOR_0 per spec, crushing those parts black.
+
+def _mesh_has_non_black_vertex_colors(mesh: bpy.types.Mesh, attr_name: str, threshold: float = 0.01) -> bool:
+    """True when mesh carries the named color attribute and at least one RGB channel exceeds threshold.
+
+    Missing or empty attributes evaluate to (0, 0, 0) in Blender shaders and therefore return False.
     """
-    seen_mats: set[int] = set()
-    stripped = 0
+    attr = None
+    color_attrs = getattr(mesh, "color_attributes", None)
+    if color_attrs is not None:
+        attr = color_attrs.get(attr_name)
+    if attr is None and hasattr(mesh, "attributes"):
+        attr = mesh.attributes.get(attr_name)
+    if attr is None or len(attr.data) == 0:
+        return False
 
+    count = len(attr.data)
+    try:
+        buf = array.array("f", [0.0]) * (count * 4)
+        attr.data.foreach_get("color", buf)
+        for i in range(0, len(buf), 4):
+            if buf[i] > threshold or buf[i + 1] > threshold or buf[i + 2] > threshold:
+                return True
+        return False
+    except (TypeError, ValueError, RuntimeError):
+        for elem in attr.data:
+            col = getattr(elem, "color", None)
+            if col is not None and len(col) >= 3:
+                if col[0] > threshold or col[1] > threshold or col[2] > threshold:
+                    return True
+        return False
+
+
+def strip_vertex_color_multipliers(objects: list[bpy.types.Object]) -> int:
+    """Bypasses glTF COLOR_0 Attribute -> Mix (Multiply) nodes on Principled BSDF Base Color
+    ONLY when every mesh using that material has uniform near-black (or absent) COLOR_0.
+
+    Preserves legitimate non-black custom-shader vertex colors while still fixing legacy
+    v0.2.0 / Howa Type 20 black vertex-color streams that would otherwise crush albedo to black.
+    """
+    mat_meshes: dict[int, tuple[bpy.types.Material, list[bpy.types.Mesh]]] = {}
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None:
+                continue
+            ptr = mat.as_pointer()
+            entry = mat_meshes.get(ptr)
+            if entry is None:
+                mat_meshes[ptr] = (mat, [obj.data])
+            else:
+                entry[1].append(obj.data)
+
+    stripped = 0
+    for mat, meshes in mat_meshes.values():
+        tree = mat.node_tree
+        if tree is None:
+            continue
+        bsdf = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None or "Base Color" not in bsdf.inputs:
+            continue
+
+        queue: list[bpy.types.NodeSocket] = [bsdf.inputs["Base Color"]]
+        visited_nodes: set[int] = set()
+        while queue:
+            sock = queue.pop(0)
+            if not sock.is_linked or not sock.links:
+                continue
+            link = sock.links[0]
+            src_node = link.from_node
+            if src_node is None or src_node.as_pointer() in visited_nodes:
+                continue
+            visited_nodes.add(src_node.as_pointer())
+
+            if _is_vertex_color_node(src_node):
+                attr_name = _get_vertex_color_attr_name(src_node)
+                if any(_mesh_has_non_black_vertex_colors(m, attr_name) for m in meshes):
+                    continue
+                tree.links.remove(link)
+                if not _node_has_outgoing_links(src_node):
+                    tree.nodes.remove(src_node)
+                stripped += 1
+                continue
+
+            if _is_multiply_color_mix(src_node):
+                rgba_inputs = [inp for inp in src_node.inputs if inp.type == "RGBA"]
+                if len(rgba_inputs) == 2:
+                    a_sock, b_sock = rgba_inputs
+                    a_vcol = a_sock.is_linked and _is_vertex_color_node(a_sock.links[0].from_node)
+                    b_vcol = b_sock.is_linked and _is_vertex_color_node(b_sock.links[0].from_node)
+                    if a_vcol != b_vcol:
+                        vcol_node = a_sock.links[0].from_node if a_vcol else b_sock.links[0].from_node
+                        attr_name = _get_vertex_color_attr_name(vcol_node)
+                        if any(_mesh_has_non_black_vertex_colors(m, attr_name) for m in meshes):
+                            continue
+
+                        keep_sock = b_sock if a_vcol else a_sock
+                        upstream_sock = keep_sock.links[0].from_socket if (keep_sock.is_linked and keep_sock.links) else None
+                        fallback_color = tuple(keep_sock.default_value) if upstream_sock is None else None
+
+                        rgba_outputs = [out for out in src_node.outputs if out.type == "RGBA"]
+                        downstream_targets: list[bpy.types.NodeSocket] = []
+                        for out in rgba_outputs:
+                            for out_link in list(out.links):
+                                downstream_targets.append(out_link.to_socket)
+                                tree.links.remove(out_link)
+
+                        for target_sock in downstream_targets:
+                            if upstream_sock is not None:
+                                tree.links.new(upstream_sock, target_sock)
+                            elif fallback_color is not None and hasattr(target_sock, "default_value"):
+                                target_sock.default_value = fallback_color
+
+                        tree.nodes.remove(src_node)
+                        if vcol_node is not None and not _node_has_outgoing_links(vcol_node):
+                            tree.nodes.remove(vcol_node)
+                        stripped += 1
+                        if upstream_sock is not None:
+                            queue.extend(downstream_targets)
+                        continue
+
+                queue.extend(rgba_inputs)
+
+    return stripped
+
+
+def configure_eevee_glass_materials(objects: list[bpy.types.Object]) -> int:
+    """Enables EEVEE raytraced refraction on imported glass materials so OPAQUE transmissive lenses stay transparent."""
+    from . import lookdev
+
+    seen_mats: set[int] = set()
+    configured = 0
     for obj in objects:
         if obj.type != "MESH" or obj.data is None:
             continue
@@ -119,69 +289,16 @@ def strip_vertex_color_multipliers(objects: list[bpy.types.Object]) -> int:
             if mat is None or mat.as_pointer() in seen_mats:
                 continue
             seen_mats.add(mat.as_pointer())
-
-            tree = mat.node_tree
-            if tree is None:
-                continue
-            bsdf = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-            if bsdf is None or "Base Color" not in bsdf.inputs:
+            if not lookdev.is_glass_material(mat):
                 continue
 
-            queue: list[bpy.types.NodeSocket] = [bsdf.inputs["Base Color"]]
-            visited_nodes: set[int] = set()
-            while queue:
-                sock = queue.pop(0)
-                if not sock.is_linked or not sock.links:
-                    continue
-                link = sock.links[0]
-                src_node = link.from_node
-                if src_node is None or src_node.as_pointer() in visited_nodes:
-                    continue
-                visited_nodes.add(src_node.as_pointer())
-
-                if _is_vertex_color_node(src_node):
-                    tree.links.remove(link)
-                    if not _node_has_outgoing_links(src_node):
-                        tree.nodes.remove(src_node)
-                    stripped += 1
-                    continue
-
-                if _is_multiply_color_mix(src_node):
-                    rgba_inputs = [inp for inp in src_node.inputs if inp.type == "RGBA"]
-                    if len(rgba_inputs) == 2:
-                        a_sock, b_sock = rgba_inputs
-                        a_vcol = a_sock.is_linked and _is_vertex_color_node(a_sock.links[0].from_node)
-                        b_vcol = b_sock.is_linked and _is_vertex_color_node(b_sock.links[0].from_node)
-                        if a_vcol != b_vcol:
-                            vcol_node = a_sock.links[0].from_node if a_vcol else b_sock.links[0].from_node
-                            keep_sock = b_sock if a_vcol else a_sock
-                            upstream_sock = keep_sock.links[0].from_socket if (keep_sock.is_linked and keep_sock.links) else None
-                            fallback_color = tuple(keep_sock.default_value) if upstream_sock is None else None
-
-                            rgba_outputs = [out for out in src_node.outputs if out.type == "RGBA"]
-                            downstream_targets: list[bpy.types.NodeSocket] = []
-                            for out in rgba_outputs:
-                                for out_link in list(out.links):
-                                    downstream_targets.append(out_link.to_socket)
-                                    tree.links.remove(out_link)
-
-                            for target_sock in downstream_targets:
-                                if upstream_sock is not None:
-                                    tree.links.new(upstream_sock, target_sock)
-                                elif fallback_color is not None and hasattr(target_sock, "default_value"):
-                                    target_sock.default_value = fallback_color
-
-                            tree.nodes.remove(src_node)
-                            if vcol_node is not None and not _node_has_outgoing_links(vcol_node):
-                                tree.nodes.remove(vcol_node)
-                            stripped += 1
-                            if upstream_sock is not None:
-                                queue.extend(downstream_targets)
-                            continue
-
-                    queue.extend(rgba_inputs)
-
-    return stripped
+            if hasattr(mat, "use_raytrace_refraction"):
+                mat.use_raytrace_refraction = True
+                configured += 1
+            elif hasattr(mat, "use_screen_refraction"):
+                mat.use_screen_refraction = True
+                configured += 1
+    return configured
 
 
 def import_glb_file(
@@ -207,6 +324,7 @@ def import_glb_file(
         raise RuntimeError(f"glTF import produced no objects for '{resolved_path.name}'")
 
     strip_vertex_color_multipliers(new_objects)
+    configure_eevee_glass_materials(new_objects)
 
     if use_item_collection:
         col_name = metadata.strip_blender_dup_suffix(root.name) or resolved_path.stem

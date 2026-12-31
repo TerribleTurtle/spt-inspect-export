@@ -30,9 +30,11 @@ internal sealed class MeshExtractor(ManualLogSource logger)
         return CaptureStaticMesh(mesh);
     }
 
-    public CapturedMeshSource? CaptureFromSkinnedMeshRenderer(SkinnedMeshRenderer smr)
+    public CapturedMeshSource? CaptureFromSkinnedMeshRenderer(SkinnedMeshRenderer smr, out bool usedBindPoseFallback)
     {
+        usedBindPoseFallback = false;
         Mesh? baked = null;
+        bool bakeThrew = false;
         try
         {
             baked = new Mesh();
@@ -48,7 +50,8 @@ internal sealed class MeshExtractor(ManualLogSource logger)
         }
         catch (Exception ex)
         {
-            _logger.LogWarning($"[MeshExtractor] BakeMesh failed on '{smr.name}', falling back to sharedMesh: {ex.Message}");
+            bakeThrew = true;
+            _logger.LogWarning($"[MeshExtractor] BakeMesh failed on '{smr.name}', falling back to unposed bind-pose sharedMesh: {ex.Message}");
         }
         finally
         {
@@ -59,7 +62,19 @@ internal sealed class MeshExtractor(ManualLogSource logger)
         }
 
         Mesh? shared = smr.sharedMesh;
-        return shared != null ? CaptureStaticMesh(shared) : null;
+        if (shared == null)
+        {
+            return null;
+        }
+
+        if (!bakeThrew)
+        {
+            _logger.LogWarning(
+                $"[MeshExtractor] BakeMesh yielded 0 usable vertices on SkinnedMeshRenderer '{smr.name}', falling back to unposed bind-pose sharedMesh.");
+        }
+
+        usedBindPoseFallback = true;
+        return CaptureStaticMesh(shared);
     }
 
     private CapturedMeshSource? CaptureStaticMesh(Mesh mesh)

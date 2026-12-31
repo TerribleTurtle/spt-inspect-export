@@ -48,6 +48,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             // Capture all config entries on the main thread into an immutable pure-C# record.
             var jobSettings = new ExportJobSettings(
                 ExportDirectory: ResolveExportDirectory(),
+                ExportProfile: ExportConfig.ExportProfile.Value,
                 IncludeEmptySockets: ExportConfig.IncludeEmptySockets.Value,
                 OverwriteExisting: ExportConfig.OverwriteExisting.Value,
                 CompressionMode: ExportConfig.TextureCompression.Value,
@@ -138,10 +139,11 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 job.BundleSnapshot,
                 msg => warnings.Enqueue(msg));
 
+            GltfExportOptions gltfOptions = GltfExportOptions.ForProfile(settings.ExportProfile);
             var pipelineOptions = new ExportPipelineOptions(
                 CompressionMode: settings.CompressionMode,
                 MaxDegreeOfParallelism: settings.MaxDegreeOfParallelism,
-                GltfOptions: GltfExportOptions.BlenderReady);
+                GltfOptions: gltfOptions);
 
             int capturedMaterialCount = job.SceneSnapshot.Materials.Count;
             CompiledSceneResult sceneResult = CompileSceneAndReleaseSnapshot(
@@ -153,7 +155,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             {
                 string msg =
                     $"Aborted export for '{displayName}': 0 meshes extracted (failed={sceneResult.FailedMeshCount}, skipped={sceneResult.SkippedRendererCount}, primaryBundles={bundleLookup.PrimaryBundleCount}).";
-                WriteLastErrorLog(settings.ExportDirectory, msg);
+                WriteLastErrorLog(settings.ExportDirectory, FormatDiagnosticsReport(msg, warnings));
                 DispatchToMainThread(
                     warnings,
                     () =>
@@ -165,7 +167,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             }
 
             var glbSw = Stopwatch.StartNew();
-            byte[] glbBytes = GltfExportBuilder.BuildGlb(sceneResult.Scene, GltfExportOptions.BlenderReady);
+            byte[] glbBytes = GltfExportBuilder.BuildGlb(sceneResult.Scene, gltfOptions);
             glbSw.Stop();
             long glbBuildMs = glbSw.ElapsedMilliseconds;
 
@@ -196,7 +198,8 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
             writeSw.Stop();
 
             totalStopwatch.Stop();
-            ClearLastErrorLog(settings.ExportDirectory);
+            int totalFailed = sceneResult.FailedMeshCount + failedTextureCount;
+            bool hasPartialFailures = totalFailed > 0;
 
             string fileName = Path.GetFileName(outputPath);
             long sizeKb = glbBytes.Length / 1024;
@@ -210,17 +213,41 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
                 $"materials={capturedMaterialCount}, blits={blitCount} (failed={failedTextureCount}, " +
                 $"pngEncoded={sceneResult.UniquePngEncodeCount}, pngCacheHits={sceneResult.PngCacheHits}) -> {outputPath}";
 
+            if (hasPartialFailures)
+            {
+                WriteLastErrorLog(
+                    settings.ExportDirectory,
+                    FormatDiagnosticsReport(
+                        $"Partial export for '{fileName}': {sceneResult.FailedMeshCount} mesh(es) and {failedTextureCount} texture(s) failed.",
+                        warnings));
+            }
+            else
+            {
+                ClearLastErrorLog(settings.ExportDirectory);
+            }
+
+            string toast = hasPartialFailures
+                ? $"Exported {fileName} ({totalFailed} meshes/textures skipped — see last_error.log)"
+                : $"Exported {fileName} ({sizeKb} KB)";
+
             DispatchToMainThread(
                 warnings,
                 () =>
                 {
-                    _logger.LogInfo(summary);
-                    NotifyMainThread($"Exported {fileName} ({sizeKb} KB)");
+                    if (hasPartialFailures)
+                    {
+                        _logger.LogWarning(summary);
+                    }
+                    else
+                    {
+                        _logger.LogInfo(summary);
+                    }
+                    NotifyMainThread(toast);
                 });
         }
         catch (Exception ex)
         {
-            WriteLastErrorLog(settings.ExportDirectory, ex.ToString());
+            WriteLastErrorLog(settings.ExportDirectory, FormatDiagnosticsReport(ex.ToString(), warnings));
             string shortMsg = ex.Message.Length > 80 ? ex.Message[..80] : ex.Message;
             string errorLog = $"[InspectExport] Export failed: {ex}";
             string toast = $"InspectExport error ({ex.GetType().Name}): {shortMsg}";
@@ -351,6 +378,24 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
         return string.IsNullOrEmpty(result) ? "exported_item" : result;
     }
 
+    private static string FormatDiagnosticsReport(string headline, ConcurrentQueue<string> warnings)
+    {
+        if (warnings.IsEmpty)
+        {
+            return headline;
+        }
+
+        var sb = new StringBuilder(headline.Length + 256);
+        sb.AppendLine(headline);
+        sb.AppendLine("Warnings:");
+        foreach (string warning in warnings)
+        {
+            sb.Append("  - ").AppendLine(warning);
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
     private static void WriteLastErrorLog(string dir, string details)
     {
         try
@@ -395,6 +440,7 @@ internal sealed class ExportCoordinator(ManualLogSource logger, BundleIndex bund
 
     private sealed record ExportJobSettings(
         string ExportDirectory,
+        ExportProfile ExportProfile,
         bool IncludeEmptySockets,
         bool OverwriteExisting,
         PngCompressionMode CompressionMode,
