@@ -4,6 +4,22 @@ All notable changes to Inspect Export are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+Eliminates Blender sidebar hover and viewport-drag frame drops, adds LZMA1 bundle decoding and export profiles for Unity/Blender workflows, and hardens optics, sockets, and material controls.
+
+### SPT 5.0 Client Mod
+- Added an `F12` `Export / Export Profile` setting supporting `BlenderStudio` (default, centered origin with `originOffset`, flattened boilerplate wrappers, grouped sub-parts, uniform-black vertex color stripping) and `PreserveUnityLayout` (keeps Unity `(0,0,0)` mounting pivot, raw hierarchy, and vertex colors).
+- Added native LZMA1 decompression (`LzmaDecoder`), per-bundle fault isolation, SPT 5.0 mod bundle path discovery, and partial-failure toast/log diagnostics when reading custom or compressed `.bundle` archives.
+- Improved physical optics, reticle/lens classification, non-`mod_*` slot handling, and custom shader material/texture extraction fidelity.
+- Resolved Windows Downloads path via Known Folder (`SHGetKnownFolderPath`) so redirected Downloads folders work automatically.
+
+### Companion Blender Extension (4.2+ / 5.3+)
+- Fixed severe viewport FPS drops when hovering the Inspect Export sidebar or moving any object in the scene while the sidebar is visible: replaced `O(K * N)` `Object.children` walks with single-pass parent maps, cached scene roots, subtrees, category objects, materials, and empty sockets across transform/pose updates, and replaced linear `view_layer.objects` / `bpy.data.objects.get` redraw lookups.
+- Improved EEVEE raytraced glass setup on import and in the `1080p EEVEE` preset, smart `COLOR_0` vertex-color stripping (preserving non-black custom vertex colors), and live slider synchronization for `Detail Sharpness` and linked-alpha `Glass Opacity`.
+- Hardened `MESH`-typed `mod_*` socket handling across explode, detach, recursive child cloning, and snap picker validation, plus `H`-key ViewLayer visibility recovery and non-destructive Cycles GPU device detection.
+- Added Windows Known Folder detection for the default export directory preference.
+
 ## [0.2.0] - 2026-12-30
 
 Replaces the blocking export freeze with a non-blocking background pipeline and parallel texture encoding, cutting heavy weapon stalls from 5-10 seconds down to a brief ~0.3-0.6s hitch with 100% lossless Blender parity.
