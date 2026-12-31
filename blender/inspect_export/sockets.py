@@ -22,7 +22,8 @@ def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None =
         return 0
 
     state.socket_root_name = target_root.name
-    sockets = metadata.iter_item_sockets(target_root)
+    cmap = metadata.build_children_map()
+    sockets = metadata.iter_item_sockets(target_root, children_map=cmap)
     restored_index = 0
 
     for idx, sock in enumerate(sockets):
@@ -31,7 +32,7 @@ def sync_socket_list(context: bpy.types.Context, root: bpy.types.Object | None =
         entry.display_name = metadata.format_socket_display_name(sock)
         entry.short_label = metadata.format_socket_short_label(sock)
         entry.slot_path = metadata.compute_live_slot_path(sock, target_root)
-        entry.occupied = metadata.is_socket_occupied_live(sock)
+        entry.occupied = metadata.is_socket_occupied_live(sock, children_map=cmap)
         entry.socket_type = sock.type
         if sock.name == previous_obj_name:
             restored_index = idx
@@ -132,8 +133,9 @@ def _clone_descendants_recursive(
     cloned_parent: bpy.types.Object,
     target_col: bpy.types.Collection,
     visited: set[int],
+    children_map: dict[int, list[bpy.types.Object]],
 ) -> None:
-    for orig_child in sorted(orig_parent.children, key=lambda o: o.name):
+    for orig_child in sorted(children_map.get(orig_parent.as_pointer(), ()), key=lambda o: o.name):
         ptr = orig_child.as_pointer()
         if ptr in visited:
             continue
@@ -145,7 +147,7 @@ def _clone_descendants_recursive(
         child_clone.parent = cloned_parent
         child_clone.matrix_parent_inverse = orig_child.matrix_parent_inverse.copy()
         child_clone.matrix_basis = orig_child.matrix_basis.copy()
-        _clone_descendants_recursive(orig_child, child_clone, target_col, visited)
+        _clone_descendants_recursive(orig_child, child_clone, target_col, visited, children_map)
 
 
 def _clone_mesh_socket_safely(
@@ -185,8 +187,10 @@ def _clone_mesh_socket_safely(
     clone.matrix_parent_inverse = Matrix.Identity(4)
     clone.matrix_world = saved_world
 
-    _clone_descendants_recursive(socket_obj, clone, target_col, visited={socket_obj.as_pointer()})
+    children_map = metadata.build_children_map()
+    _clone_descendants_recursive(socket_obj, clone, target_col, visited={socket_obj.as_pointer()}, children_map=children_map)
     context.view_layer.update()
+    metadata.invalidate_ui_cache()
     return clone
 
 

@@ -1120,6 +1120,174 @@ def test_wave_3_hardening_regressions(g3_glb: Path, ak_glb: Path) -> None:
     )
 
 
+def test_ui_performance_and_cache_invalidation() -> None:
+    """Reproduces the 0.2.0 sidebar UI hover + object-move FPS drop and guards cache invalidation."""
+    reset_scene()
+    scene = bpy.context.scene
+
+    # Build a realistic scene: 1 weapon (~151 objects, 15 weapon mats, 3 glass mats) + 1,000 unrelated scene props
+    col = bpy.data.collections.new("perf_weapon")
+    scene.collection.children.link(col)
+
+    root = bpy.data.objects.new("perf_weapon_m4a1", None)
+    root["inspectExport"] = {"schemaVersion": 1, "slotId": "", "slotPath": "root"}
+    col.objects.link(root)
+
+    weapon_mats: list[bpy.types.Material] = []
+    for i in range(15):
+        m = bpy.data.materials.new(f"perf_weapon_mat_{i}")
+        m["inspectExport"] = {"schemaVersion": 1, "shaderName": "p0/Reflective/Bumped Specular SMap"}
+        tree = lookdev._ensure_node_tree(m)
+        assert tree is not None
+        bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        nm = tree.nodes.new("ShaderNodeNormalMap")
+        tree.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+        weapon_mats.append(m)
+
+    glass_mats: list[bpy.types.Material] = []
+    for i in range(3):
+        m = bpy.data.materials.new(f"perf_glass_mat_{i}")
+        m["inspectExport"] = {"schemaVersion": 1, "shaderName": "Custom/OpticGlass"}
+        lookdev._ensure_node_tree(m)
+        glass_mats.append(m)
+
+    base_mesh = bpy.data.meshes.new("perf_part_mesh")
+    base_mesh.from_pydata([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)], [], [(0, 1, 2)])
+    base_mesh.materials.append(weapon_mats[0])
+
+    for i in range(50):
+        sock = bpy.data.objects.new(f"mod_slot_{i:02d}", None)
+        sock["inspectExport"] = {"schemaVersion": 1, "slotId": f"mod_slot_{i:02d}"}
+        col.objects.link(sock)
+        sock.parent = root
+        for j in range(2):
+            md = base_mesh.copy()
+            md.materials[0] = glass_mats[i % 3] if (i < 3 and j == 1) else weapon_mats[(i + j) % len(weapon_mats)]
+            part = bpy.data.objects.new(f"perf_part_{i:02d}_{j}", md)
+            col.objects.link(part)
+            part.parent = sock
+
+    bg_col = bpy.data.collections.new("perf_scene_props")
+    scene.collection.children.link(bg_col)
+    moved_prop = bpy.data.objects.new("perf_moved_prop", None)
+    bg_col.objects.link(moved_prop)
+    for i in range(999):
+        o = bpy.data.objects.new(f"perf_bg_prop_{i:04d}", None)
+        bg_col.objects.link(o)
+
+    bpy.context.view_layer.update()
+    metadata.remember_active_item(bpy.context, root)
+    metadata.select_only_object(bpy.context, moved_prop)
+    bpy.context.view_layer.update()
+
+    # 1. Single-pass iter_subtree must be O(N), not O(K * N)
+    t0 = time.perf_counter()
+    subtree_objs = list(metadata.iter_subtree(root))
+    subtree_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(subtree_objs) == 151
+    assert subtree_ms < 8.0, f"iter_subtree(root) too slow ({subtree_ms:.2f} ms); likely still O(K*N) via .children"
+
+    def _simulate_sidebar_frame() -> None:
+        # Panel 1: Item & Import
+        r = metadata.resolve_active_item_root(bpy.context)
+        assert r == root
+        _ = metadata.list_scene_item_roots(bpy.context)
+        _ = bpy.ops.inspect_export.select_item_root.poll()
+        # Panel 2: Explode & Visibility
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_inspect.poll(bpy.context) is True
+        _ = scene.inspect_export.explode_factor
+        _ = bpy.ops.inspect_export.reset_explode.poll()
+        for cat_id in ("BASE_INTERNALS", "ATTACHMENTS", "GLASS", "RETICLES"):
+            objs = inspection.get_cached_category_objects(r, cat_id)
+            _ = bool(objs) and all(inspection.is_object_hidden(o, bpy.context.view_layer) for o in objs)
+        _ = bpy.ops.inspect_export.show_all_meshes.poll()
+        # Panel 3: Studio & Materials
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_lookdev.poll(bpy.context) is True
+        _ = bpy.ops.inspect_export.frame_active_item.poll()
+        part = lookdev.resolve_material_scope_target(bpy.context, r)
+        summary = lookdev.get_cached_material_summary(r, part_only=part)
+        wm = summary.weapon_mats
+        gm = summary.glass_mats
+        if wm:
+            _ = scene.inspect_export.weapon_roughness_mult
+            if any(lookdev.has_normal_map_node(m) for m in wm):
+                _ = scene.inspect_export.detail_sharpness
+        if gm:
+            _ = scene.inspect_export.glass_transmission
+            _ = scene.inspect_export.glass_opacity
+        _ = bpy.ops.inspect_export.reset_materials.poll()
+        # Panel 4: Sockets & Kitbash
+        assert inspect_export.ui.VIEW3D_PT_inspect_export_sockets.poll(bpy.context) is True
+        empties = metadata.get_cached_empty_sockets(r)
+        _ = bool(empties) and all(s.hide_viewport for s in empties)
+
+    # Warm up once (simulates panel already open on screen)
+    _simulate_sidebar_frame()
+    gen_warm = metadata._CACHE_GENERATION
+
+    # 2. Cursor hover over UI (20 redraws) must stay well under 2.0 ms/frame with zero cache churn
+    t_hover = time.perf_counter()
+    for _ in range(20):
+        _simulate_sidebar_frame()
+    hover_ms = (time.perf_counter() - t_hover) / 20.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Sidebar hover redraws must not invalidate UI cache"
+    assert hover_ms < 2.0, f"Sidebar redraw on hover too slow: {hover_ms:.2f} ms/frame (expected < 2.0 ms)"
+
+    # 3. Moving an unrelated scene object (20 drag frames + view_layer.update) must keep cache warm & fast!
+    t_drag = time.perf_counter()
+    for i in range(20):
+        moved_prop.location.x = float(i) * 0.05
+        bpy.context.view_layer.update()
+        _simulate_sidebar_frame()
+    drag_ms = (time.perf_counter() - t_drag) / 20.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Moving an unrelated scene object must not invalidate UI cache"
+    assert drag_ms < 3.0, f"Sidebar redraw while moving scene object too slow: {drag_ms:.2f} ms/frame (expected < 3.0 ms)"
+
+    # 4. Moving the weapon root itself (151 objects transforming) must also keep cache warm!
+    t_root_drag = time.perf_counter()
+    for i in range(10):
+        root.location.z = float(i) * 0.02
+        bpy.context.view_layer.update()
+        _simulate_sidebar_frame()
+    root_drag_ms = (time.perf_counter() - t_root_drag) / 10.0 * 1000.0
+    assert metadata._CACHE_GENERATION == gen_warm, "Moving the weapon root must not invalidate UI cache"
+    assert root_drag_ms < 4.0, f"Sidebar redraw while moving weapon root too slow: {root_drag_ms:.2f} ms/frame"
+
+    # 5. Structural mutations MUST invalidate caches immediately
+    # 5a. Adding a new root item appears in list_scene_item_roots
+    root2 = bpy.data.objects.new("perf_weapon_ak", None)
+    root2["inspectExport"] = {"schemaVersion": 1, "slotId": "", "slotPath": "root"}
+    col.objects.link(root2)
+    bpy.context.view_layer.update()
+    assert metadata._CACHE_GENERATION > gen_warm, "Adding an object must invalidate UI cache"
+    assert root2 in metadata.list_scene_item_roots(bpy.context)
+
+    # 5b. Reparenting root2 inside a mod_* socket removes it from top-level roots
+    gen_before_reparent = metadata._CACHE_GENERATION
+    first_sock = bpy.data.objects["mod_slot_00"]
+    root2.parent = first_sock
+    bpy.context.view_layer.update()
+    assert metadata._CACHE_GENERATION > gen_before_reparent, "Reparenting must invalidate UI cache"
+    assert root2 not in metadata.list_scene_item_roots(bpy.context)
+
+    # 5c. Removing a socket updates cached empty sockets & attachment counts
+    removed_sock = bpy.data.objects["mod_slot_49"]
+    bpy.data.objects.remove(removed_sock, do_unlink=True)
+    bpy.context.view_layer.update()
+    assert len(metadata.get_cached_empty_sockets(root)) == 49
+
+    # 5d. Material tweaks & reset update reset_materials.poll() live
+    assert bpy.ops.inspect_export.reset_materials.poll() is False
+    lookdev.apply_weapon_roughness(root, 0.7)
+    assert bpy.ops.inspect_export.reset_materials.poll() is True
+    lookdev.reset_item_materials(root)
+    assert bpy.ops.inspect_export.reset_materials.poll() is False
+
+    # 5e. Orphan (unlinked) object must not crash is_object_hidden
+    orphan = bpy.data.objects.new("perf_orphan_obj", None)
+    assert inspection.is_object_hidden(orphan, bpy.context.view_layer) is False
+
+
 def main() -> int:
     inspect_export.register()
     try:
@@ -1139,6 +1307,7 @@ def main() -> int:
                 ("wave_2_4_reversible_material_helpers", lambda: test_wave_2_4_reversible_material_helpers(g3_glb)),
                 ("strip_vertex_color_multipliers", lambda: test_strip_vertex_color_multipliers()),
                 ("wave_3_hardening_regressions", lambda: test_wave_3_hardening_regressions(g3_glb, ak_glb)),
+                ("ui_performance_and_cache_invalidation", lambda: test_ui_performance_and_cache_invalidation()),
             ]
             for name, fn in tests:
                 fn()

@@ -218,9 +218,9 @@ class VIEW3D_PT_inspect_export_lookdev(bpy.types.Panel):
         scope_row.prop(state, "material_target_scope", expand=True)
 
         part_target = lookdev.resolve_material_scope_target(context, active_root)
-        target_mats = lookdev.collect_item_materials(active_root, part_only=part_target)
-        weapon_mats = [m for m in target_mats if lookdev.is_weapon_material(m)]
-        glass_mats = [m for m in target_mats if lookdev.is_glass_material(m)]
+        mat_summary = lookdev.get_cached_material_summary(active_root, part_only=part_target)
+        weapon_mats = mat_summary.weapon_mats
+        glass_mats = mat_summary.glass_mats
 
         if state.material_target_scope == "PART":
             if part_target is not None:
@@ -285,7 +285,7 @@ class VIEW3D_PT_inspect_export_sockets(bpy.types.Panel):
         if active_root is None:
             return
 
-        empties = [s for s in metadata.iter_item_sockets(active_root) if s.type == "EMPTY"]
+        empties = metadata.get_cached_empty_sockets(active_root)
         sockets_hidden = bool(empties) and all(s.hide_viewport for s in empties)
         sock_btn_text = "Show Sockets" if sockets_hidden else "Hide Sockets"
 

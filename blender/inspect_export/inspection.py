@@ -1,7 +1,8 @@
 """Non-destructive per-item exploded view and deterministic part visibility toggles."""
 
+from collections.abc import Mapping, Sequence
+
 import bpy
-from bpy.app.handlers import persistent
 from bpy.props import EnumProperty
 from mathutils import Vector
 
@@ -117,8 +118,13 @@ def _is_better_primary_body(candidate: tuple[int, float, int], best: tuple[int, 
     return candidate[2] > best[2]
 
 
-def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
+def find_base_internals(
+    root: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> list[bpy.types.Object]:
     """Returns root-level non-socket internal meshes excluding the primary root body housing."""
+    cmap = children_map if children_map is not None else metadata.build_children_map()
     base_meshes: list[bpy.types.Object] = []
     stack: list[bpy.types.Object] = [root]
     visited: set[int] = set()
@@ -136,9 +142,11 @@ def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
         if current.type == "MESH" and current.data is not None and len(current.data.vertices) > 0:
             base_meshes.append(current)
 
-        for child in reversed(sorted(current.children, key=lambda o: o.name)):
-            if not metadata.is_mod_socket(child):
-                stack.append(child)
+        raw_children = cmap.get(ptr)
+        if raw_children:
+            for child in reversed(sorted(raw_children, key=lambda o: o.name)):
+                if not metadata.is_mod_socket(child):
+                    stack.append(child)
 
     if len(base_meshes) <= 1:
         return []
@@ -154,94 +162,119 @@ def find_base_internals(root: bpy.types.Object) -> list[bpy.types.Object]:
     return [obj for idx, obj in enumerate(base_meshes) if idx != primary_idx]
 
 
-def find_attachment_meshes(root: bpy.types.Object) -> list[bpy.types.Object]:
-    """Returns all MESH objects mounted inside any mod_* socket under root."""
+def find_attachment_meshes(
+    root: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> list[bpy.types.Object]:
+    """Returns all MESH objects mounted inside any mod_* socket under root in a single O(N) pass."""
+    cmap = children_map if children_map is not None else metadata.build_children_map()
     result: list[bpy.types.Object] = []
-    seen: set[int] = set()
-    for sock in metadata.iter_item_sockets(root):
-        for obj in metadata.iter_subtree(sock):
-            if obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
-                continue
-            ptr = obj.as_pointer()
-            if ptr not in seen:
-                seen.add(ptr)
-                result.append(obj)
+    stack: list[tuple[bpy.types.Object, bool]] = [(root, False)]
+    visited: set[int] = set()
+
+    while stack:
+        current, in_socket = stack.pop()
+        ptr = current.as_pointer()
+        if ptr in visited:
+            continue
+        visited.add(ptr)
+
+        now_in_socket = in_socket or (current != root and metadata.is_mod_socket(current))
+        if now_in_socket and current.type == "MESH" and current.data is not None and len(current.data.vertices) > 0:
+            result.append(current)
+
+        raw_children = cmap.get(ptr)
+        if raw_children:
+            for child in reversed(sorted(raw_children, key=lambda o: o.name)):
+                stack.append((child, now_in_socket))
+
     return result
 
 
-def find_glass_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
+def find_glass_objects(
+    root: bpy.types.Object,
+    *,
+    subtree: Sequence[bpy.types.Object] | None = None,
+) -> list[bpy.types.Object]:
     """Mesh objects whose assigned materials all match Glass / DepthZwrite / BackLens."""
     result: list[bpy.types.Object] = []
-    for obj in metadata.iter_subtree(root):
+    nodes = subtree if subtree is not None else metadata.iter_subtree(root)
+    for obj in nodes:
         mats = _assigned_materials(obj)
         if mats and all(is_glass_shader(metadata.get_material_shader_name(m)) for m in mats):
             result.append(obj)
     return result
 
 
-def find_reticle_objects(root: bpy.types.Object) -> list[bpy.types.Object]:
+def find_reticle_objects(
+    root: bpy.types.Object,
+    *,
+    subtree: Sequence[bpy.types.Object] | None = None,
+) -> list[bpy.types.Object]:
     """Mesh objects whose assigned materials all match OpticSight / Collimator."""
     result: list[bpy.types.Object] = []
-    for obj in metadata.iter_subtree(root):
+    nodes = subtree if subtree is not None else metadata.iter_subtree(root)
+    for obj in nodes:
         mats = _assigned_materials(obj)
         if mats and all(is_reticle_shader(metadata.get_material_shader_name(m)) for m in mats):
             result.append(obj)
     return result
 
 
-_CATEGORY_NAME_CACHE: dict[tuple[str, int, int], dict[str, tuple[str, ...]]] = {}
+_CATEGORY_OBJECT_CACHE: dict[tuple[int, int, int, int], dict[str, tuple[bpy.types.Object, ...]]] = {}
+
+
+def _clear_category_cache() -> None:
+    _CATEGORY_OBJECT_CACHE.clear()
+
+
+metadata.register_cache_invalidator(_clear_category_cache)
 
 
 def invalidate_ui_cache() -> None:
-    """Clears lightweight Panel.draw() category name cache after hierarchy/import mutations."""
-    _CATEGORY_NAME_CACHE.clear()
-
-
-@persistent
-def _on_scene_history_change(_scene: object = None, _depsgraph: object = None) -> None:
-    invalidate_ui_cache()
+    """Clears all lightweight Panel.draw() caches after hierarchy/import mutations."""
+    metadata.invalidate_ui_cache()
 
 
 def register_handlers() -> None:
-    for handler_list in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
-        if _on_scene_history_change not in handler_list:
-            handler_list.append(_on_scene_history_change)
+    metadata.register_handlers()
 
 
 def unregister_handlers() -> None:
-    for handler_list in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
-        if _on_scene_history_change in handler_list:
-            handler_list.remove(_on_scene_history_change)
-    invalidate_ui_cache()
+    metadata.unregister_handlers()
 
 
 def get_cached_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
-    """Fast Panel.draw()-safe lookup of category objects (caches names, never stale RNA pointers)."""
-    cache_key = (root.name, len(bpy.data.objects), len(bpy.data.materials))
-    entry = _CATEGORY_NAME_CACHE.get(cache_key)
-    if entry is None:
-        if len(_CATEGORY_NAME_CACHE) > 16:
-            _CATEGORY_NAME_CACHE.clear()
-        entry = {
-            "BASE_INTERNALS": tuple(o.name for o in find_base_internals(root)),
-            "ATTACHMENTS": tuple(o.name for o in find_attachment_meshes(root)),
-            "GLASS": tuple(o.name for o in find_glass_objects(root)),
-            "RETICLES": tuple(o.name for o in find_reticle_objects(root)),
-        }
-        _CATEGORY_NAME_CACHE[cache_key] = entry
-
-    names = entry.get(category)
-    if names is None:
-        return get_category_objects(root, category)
-
-    resolved: list[bpy.types.Object] = []
-    for name in names:
-        obj = bpy.data.objects.get(name)
-        if obj is None:
-            invalidate_ui_cache()
+    """Fast Panel.draw()-safe lookup of category objects (cleared on lifecycle/structural updates)."""
+    cache_key = metadata.get_cache_stamp(root.as_pointer())
+    entry = _CATEGORY_OBJECT_CACHE.get(cache_key)
+    if entry is not None:
+        objs = entry.get(category)
+        if objs is None:
             return get_category_objects(root, category)
-        resolved.append(obj)
-    return resolved
+        if metadata.are_valid_ids(objs):
+            return list(objs)
+        metadata.invalidate_ui_cache()
+        cache_key = metadata.get_cache_stamp(root.as_pointer())
+
+    if len(_CATEGORY_OBJECT_CACHE) > 16:
+        _CATEGORY_OBJECT_CACHE.clear()
+
+    cmap = metadata.build_children_map()
+    subtree = tuple(metadata.iter_subtree(root, children_map=cmap))
+    entry = {
+        "BASE_INTERNALS": tuple(find_base_internals(root, children_map=cmap)),
+        "ATTACHMENTS": tuple(find_attachment_meshes(root, children_map=cmap)),
+        "GLASS": tuple(find_glass_objects(root, subtree=subtree)),
+        "RETICLES": tuple(find_reticle_objects(root, subtree=subtree)),
+    }
+    _CATEGORY_OBJECT_CACHE[cache_key] = entry
+
+    objs = entry.get(category)
+    if objs is None:
+        return get_category_objects(root, category)
+    return list(objs)
 
 
 def get_category_objects(root: bpy.types.Object, category: str) -> list[bpy.types.Object]:
@@ -261,8 +294,12 @@ def is_object_hidden(obj: bpy.types.Object, view_layer: bpy.types.ViewLayer | No
     if obj.hide_viewport:
         return True
     vl = view_layer if view_layer is not None else getattr(bpy.context, "view_layer", None)
-    if vl is not None and obj.name in vl.objects and obj.hide_get(view_layer=vl):
-        return True
+    if vl is not None:
+        try:
+            if obj.hide_get(view_layer=vl):
+                return True
+        except RuntimeError:
+            return False
     return False
 
 
@@ -347,14 +384,15 @@ def _collect_explodable_targets(root: bpy.types.Object) -> list[bpy.types.Object
             seen.add(ptr)
             targets.append(obj)
 
-    for internal_obj in find_base_internals(root):
+    cmap = metadata.build_children_map()
+    for internal_obj in find_base_internals(root, children_map=cmap):
         _add(internal_obj)
 
-    for sock in metadata.iter_item_sockets(root):
+    for sock in metadata.iter_item_sockets(root, children_map=cmap):
         if sock.type == "MESH":
             _add(sock)
             continue
-        occupants = metadata.get_socket_direct_occupants(sock)
+        occupants = metadata.get_socket_direct_occupants(sock, children_map=cmap)
         for occ in occupants:
             _add(occ)
 

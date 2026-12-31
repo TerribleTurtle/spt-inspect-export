@@ -3,6 +3,7 @@
 import json
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import bpy
 from bpy.props import EnumProperty
@@ -489,30 +490,59 @@ def apply_render_preset(context: bpy.types.Context, preset: str) -> str:
 # --- Reversible Material Helpers ---
 
 
-def collect_item_materials(
+@dataclass(frozen=True)
+class MaterialScopeSummary:
+    all_mats: tuple[bpy.types.Material, ...]
+    weapon_mats: tuple[bpy.types.Material, ...]
+    glass_mats: tuple[bpy.types.Material, ...]
+
+
+_EMPTY_MATERIAL_SUMMARY = MaterialScopeSummary(all_mats=(), weapon_mats=(), glass_mats=())
+_MATERIAL_SUMMARY_CACHE: dict[tuple[int, int, int, int, int], MaterialScopeSummary] = {}
+
+
+def _clear_material_cache() -> None:
+    _MATERIAL_SUMMARY_CACHE.clear()
+
+
+metadata.register_cache_invalidator(_clear_material_cache)
+
+
+def get_cached_material_summary(
     root: bpy.types.Object | None,
     *,
     part_only: bpy.types.Object | None = None,
-) -> list[bpy.types.Material]:
-    """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
-    if part_only is not None and part_only.type == "MESH":
-        seen_part: set[int] = set()
-        part_mats: list[bpy.types.Material] = []
-        for slot in part_only.material_slots:
-            mat = slot.material
-            if mat is None:
-                continue
-            ptr = mat.as_pointer()
-            if ptr not in seen_part:
-                seen_part.add(ptr)
-                part_mats.append(mat)
-        return part_mats
+) -> MaterialScopeSummary:
+    """Fast Panel.draw()-safe cached weapon/glass material classification for root or a single part."""
+    if root is None and (part_only is None or part_only.type != "MESH"):
+        return _EMPTY_MATERIAL_SUMMARY
 
-    if root is None:
-        return []
+    root_ptr = root.as_pointer() if root is not None else 0
+    part_ptr = part_only.as_pointer() if (part_only is not None and part_only.type == "MESH") else 0
+    cache_key = (part_ptr, *metadata.get_cache_stamp(root_ptr))
+
+    cached = _MATERIAL_SUMMARY_CACHE.get(cache_key)
+    if cached is not None:
+        if metadata.are_valid_ids(cached.all_mats):
+            return cached
+        metadata.invalidate_ui_cache()
+        cache_key = (part_ptr, *metadata.get_cache_stamp(root_ptr))
+
+    if len(_MATERIAL_SUMMARY_CACHE) > 32:
+        _MATERIAL_SUMMARY_CACHE.clear()
+
+    if part_only is not None and part_only.type == "MESH":
+        objs: tuple[bpy.types.Object, ...] = (part_only,)
+    elif root is not None:
+        objs = metadata.get_cached_subtree(root)
+    else:
+        objs = ()
+
     seen: set[int] = set()
-    mats: list[bpy.types.Material] = []
-    for obj in metadata.iter_subtree(root):
+    all_mats: list[bpy.types.Material] = []
+    weapon_mats: list[bpy.types.Material] = []
+    glass_mats: list[bpy.types.Material] = []
+    for obj in objs:
         if obj.type != "MESH":
             continue
         for slot in obj.material_slots:
@@ -520,10 +550,31 @@ def collect_item_materials(
             if mat is None:
                 continue
             ptr = mat.as_pointer()
-            if ptr not in seen:
-                seen.add(ptr)
-                mats.append(mat)
-    return mats
+            if ptr in seen:
+                continue
+            seen.add(ptr)
+            all_mats.append(mat)
+            if is_weapon_material(mat):
+                weapon_mats.append(mat)
+            elif is_glass_material(mat):
+                glass_mats.append(mat)
+
+    summary = MaterialScopeSummary(
+        all_mats=tuple(all_mats),
+        weapon_mats=tuple(weapon_mats),
+        glass_mats=tuple(glass_mats),
+    )
+    _MATERIAL_SUMMARY_CACHE[cache_key] = summary
+    return summary
+
+
+def collect_item_materials(
+    root: bpy.types.Object | None,
+    *,
+    part_only: bpy.types.Object | None = None,
+) -> list[bpy.types.Material]:
+    """Collects unique non-None materials assigned to root's subtree (or a single selected mesh)."""
+    return list(get_cached_material_summary(root, part_only=part_only).all_mats)
 
 
 def _is_material_shared_with_other_objects(mat: bpy.types.Material, part: bpy.types.Object) -> bool:
@@ -581,6 +632,7 @@ def _ensure_isolated_part_materials(
 
     if changed:
         part[PROP_ORIG_PART_MATS] = json.dumps(orig_map)
+        metadata.invalidate_ui_cache()
 
 
 def _restore_part_isolated_materials(part: bpy.types.Object, *, only_unmodified_clones: bool) -> int:
@@ -626,6 +678,9 @@ def _restore_part_isolated_materials(part: bpy.types.Object, *, only_unmodified_
     for clone_mat in clones_to_prune:
         if clone_mat.users == 0:
             bpy.data.materials.remove(clone_mat)
+
+    if restored > 0:
+        metadata.invalidate_ui_cache()
 
     return restored
 
@@ -900,10 +955,9 @@ def get_scope_material_slider(
     materials for Detail Sharpness). When bsdf_socket_name is supplied and no slider property is stored yet,
     returns 1.0 for linked sockets (multiplier baseline) or the live BSDF socket default instead of a hardcoded default.
     """
-    for mat in collect_item_materials(root, part_only=part_only):
-        matches = is_glass_material(mat) if is_glass else is_weapon_material(mat)
-        if not matches:
-            continue
+    summary = get_cached_material_summary(root, part_only=part_only)
+    target_mats = summary.glass_mats if is_glass else summary.weapon_mats
+    for mat in target_mats:
         if predicate is not None and not predicate(mat):
             continue
         if prop_key in mat:
@@ -926,9 +980,9 @@ def has_modified_materials(root: bpy.types.Object | None) -> bool:
     """True if any material assigned to root currently carries reversible lookdev edits."""
     if root is None:
         return False
-    if any(PROP_ORIG_PART_MATS in obj for obj in metadata.iter_subtree(root)):
+    if any(PROP_ORIG_PART_MATS in obj for obj in metadata.get_cached_subtree(root)):
         return True
-    return any(PROP_ORIG_MAT in mat for mat in collect_item_materials(root))
+    return any(PROP_ORIG_MAT in mat for mat in get_cached_material_summary(root).all_mats)
 
 
 _SINGLE_PROP_RESET_MAP: dict[str, tuple[str, str | None, str, bool]] = {

@@ -3,14 +3,127 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 import bpy
+from bpy.app.handlers import persistent
 from mathutils import Matrix, Vector
 
 SUPPORTED_SCHEMA_VERSION = 1
 
 _BLENDER_DUP_SUFFIX_RE = re.compile(r"\.\d{3,}$")
+
+_CACHE_GENERATION = 0
+_CACHE_INVALIDATORS: list[Callable[[], None]] = []
+_SCENE_ROOTS_CACHE: dict[
+    tuple[int, int, int, int],
+    tuple[tuple[bpy.types.Object, ...], dict[str, bpy.types.Object]],
+] = {}
+_SUBTREE_CACHE: dict[tuple[int, int, int, int], tuple[bpy.types.Object, ...]] = {}
+_EMPTY_SOCKETS_CACHE: dict[tuple[int, int, int, int], tuple[bpy.types.Object, ...]] = {}
+
+
+def register_cache_invalidator(callback: Callable[[], None]) -> None:
+    """Registers a module-level UI cache clear callback triggered on structural scene changes."""
+    if callback not in _CACHE_INVALIDATORS:
+        _CACHE_INVALIDATORS.append(callback)
+
+
+def invalidate_ui_cache() -> None:
+    """Clears all structural UI caches across modules and bumps the cache generation."""
+    global _CACHE_GENERATION
+    _CACHE_GENERATION += 1
+    _SCENE_ROOTS_CACHE.clear()
+    _SUBTREE_CACHE.clear()
+    _EMPTY_SOCKETS_CACHE.clear()
+    for clear_fn in _CACHE_INVALIDATORS:
+        clear_fn()
+
+
+def get_cache_stamp(scope_ptr: int = 0) -> tuple[int, int, int, int]:
+    """Returns a fast structural cache stamp (generation, scope_ptr, obj_count, mat_count)."""
+    return (_CACHE_GENERATION, scope_ptr, len(bpy.data.objects), len(bpy.data.materials))
+
+
+def _is_non_structural_depsgraph_update(depsgraph: object) -> bool:
+    """True when depsgraph updates are pure object transforms or armature posing (no hierarchy/material edits)."""
+    updates = getattr(depsgraph, "updates", None)
+    if not updates:
+        return False
+    for upd in updates:
+        id_block = getattr(upd, "id", None)
+        if isinstance(id_block, bpy.types.Object):
+            if getattr(upd, "is_updated_shading", False):
+                return False
+            if not getattr(upd, "is_updated_transform", False) and not getattr(upd, "is_updated_geometry", False):
+                return False
+            continue
+        if isinstance(id_block, bpy.types.Armature):
+            continue
+        return False
+    return True
+
+
+@persistent
+def _on_scene_lifecycle_change(_a: object = None, _b: object = None) -> None:
+    invalidate_ui_cache()
+
+
+@persistent
+def _on_depsgraph_update(_scene: object = None, depsgraph: object = None) -> None:
+    if depsgraph is None or not _is_non_structural_depsgraph_update(depsgraph):
+        invalidate_ui_cache()
+
+
+def register_handlers() -> None:
+    for handler_list in (
+        bpy.app.handlers.load_pre,
+        bpy.app.handlers.load_post,
+        bpy.app.handlers.undo_pre,
+        bpy.app.handlers.undo_post,
+        bpy.app.handlers.redo_pre,
+        bpy.app.handlers.redo_post,
+    ):
+        if _on_scene_lifecycle_change not in handler_list:
+            handler_list.append(_on_scene_lifecycle_change)
+    if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+
+
+def unregister_handlers() -> None:
+    for handler_list in (
+        bpy.app.handlers.load_pre,
+        bpy.app.handlers.load_post,
+        bpy.app.handlers.undo_pre,
+        bpy.app.handlers.undo_post,
+        bpy.app.handlers.redo_pre,
+        bpy.app.handlers.redo_post,
+    ):
+        if _on_scene_lifecycle_change in handler_list:
+            handler_list.remove(_on_scene_lifecycle_change)
+    if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
+    invalidate_ui_cache()
+
+
+def are_valid_ids(items: tuple[bpy.types.ID, ...]) -> bool:
+    """Fast guard verifying cached RNA references have not been freed."""
+    try:
+        for item in items:
+            _ = item.as_pointer()
+        return True
+    except ReferenceError:
+        return False
+
+
+def build_children_map() -> dict[int, list[bpy.types.Object]]:
+    """Builds parent-pointer -> children list in one O(N) pass (avoids O(N) Object.children scans)."""
+    children_by_parent: dict[int, list[bpy.types.Object]] = {}
+    for obj in bpy.data.objects:
+        parent = obj.parent
+        if parent is not None:
+            children_by_parent.setdefault(parent.as_pointer(), []).append(obj)
+    return children_by_parent
 
 
 def strip_blender_dup_suffix(name: str) -> str:
@@ -114,11 +227,11 @@ def is_mod_socket(obj: bpy.types.Object) -> bool:
 
 def is_item_root_candidate(obj: bpy.types.Object) -> bool:
     """True when obj carries top-level (non-socket, non-subpart) root inspectExport metadata."""
-    if is_mod_socket(obj):
-        return False
-
     extras = get_inspect_export_extras(obj)
     if extras is None:
+        return False
+
+    if is_mod_socket(obj):
         return False
 
     slot_id = get_extra_str(extras, "slotId").strip().lower()
@@ -174,13 +287,36 @@ def _is_top_level_scene_item_root(obj: bpy.types.Object) -> bool:
     return True
 
 
+def _get_cached_scene_roots_entry(
+    context: bpy.types.Context | None,
+) -> tuple[tuple[bpy.types.Object, ...], dict[str, bpy.types.Object]]:
+    if context is None or getattr(context, "scene", None) is None:
+        return ((), {})
+
+    scene = context.scene
+    stamp = get_cache_stamp(scene.as_pointer())
+    cached = _SCENE_ROOTS_CACHE.get(stamp)
+    if cached is not None:
+        if are_valid_ids(cached[0]):
+            return cached
+        invalidate_ui_cache()
+        stamp = get_cache_stamp(scene.as_pointer())
+
+    if len(_SCENE_ROOTS_CACHE) > 8:
+        _SCENE_ROOTS_CACHE.clear()
+
+    roots = [obj for obj in scene.objects if _is_top_level_scene_item_root(obj)]
+    roots.sort(key=lambda o: o.name)
+    roots_tuple = tuple(roots)
+    entry = (roots_tuple, {o.name: o for o in roots_tuple})
+    _SCENE_ROOTS_CACHE[stamp] = entry
+    return entry
+
+
 def list_scene_item_roots(context: bpy.types.Context | None) -> list[bpy.types.Object]:
     """Returns all top-level InspectExport item roots in the active scene, sorted by name."""
-    if context is None or getattr(context, "scene", None) is None:
-        return []
-    roots = [obj for obj in context.scene.objects if _is_top_level_scene_item_root(obj)]
-    roots.sort(key=lambda o: o.name)
-    return roots
+    roots_tuple, _ = _get_cached_scene_roots_entry(context)
+    return list(roots_tuple)
 
 
 def remember_active_item(context: bpy.types.Context | None, root: bpy.types.Object | None) -> None:
@@ -212,28 +348,38 @@ def resolve_active_item_root(context: bpy.types.Context | None) -> bpy.types.Obj
 
     selected = getattr(context, "selected_objects", None) or ()
     for candidate in selected:
+        if candidate == active:
+            continue
         root = resolve_item_root(candidate)
         if root is not None and is_item_root_candidate(root):
             return root
+
+    roots_tuple, roots_by_name = _get_cached_scene_roots_entry(context)
 
     scene = getattr(context, "scene", None)
     if scene is not None:
         state = getattr(scene, "inspect_export", None)
         remembered_name = str(getattr(state, "active_item_name", "")) if state is not None else ""
         if remembered_name:
-            remembered = scene.objects.get(remembered_name)
+            remembered = roots_by_name.get(remembered_name)
+            if remembered is None:
+                remembered = scene.objects.get(remembered_name)
             if remembered is not None and is_item_root_candidate(remembered):
                 return remembered
 
-    scene_roots = list_scene_item_roots(context)
-    if scene_roots:
-        return scene_roots[0]
+    if roots_tuple:
+        return roots_tuple[0]
 
     return active_resolved
 
 
-def iter_subtree(root: bpy.types.Object) -> Iterator[bpy.types.Object]:
-    """Deterministic pre-order traversal of root and all descendants."""
+def iter_subtree(
+    root: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> Iterator[bpy.types.Object]:
+    """Deterministic pre-order traversal of root and all descendants in O(N) time."""
+    cmap = children_map if children_map is not None else build_children_map()
     stack: list[bpy.types.Object] = [root]
     visited: set[int] = set()
 
@@ -245,14 +391,59 @@ def iter_subtree(root: bpy.types.Object) -> Iterator[bpy.types.Object]:
         visited.add(ptr)
         yield current
 
-        children = sorted(current.children, key=lambda child: child.name)
-        for child in reversed(children):
-            stack.append(child)
+        raw_children = cmap.get(ptr)
+        if raw_children:
+            children = sorted(raw_children, key=lambda child: child.name)
+            for child in reversed(children):
+                stack.append(child)
 
 
-def iter_item_sockets(root: bpy.types.Object) -> list[bpy.types.Object]:
+def get_cached_subtree(root: bpy.types.Object) -> tuple[bpy.types.Object, ...]:
+    """Cached Panel.draw()-safe pre-order tuple of root and all descendants."""
+    key = get_cache_stamp(root.as_pointer())
+    cached = _SUBTREE_CACHE.get(key)
+    if cached is not None:
+        if are_valid_ids(cached):
+            return cached
+        invalidate_ui_cache()
+        key = get_cache_stamp(root.as_pointer())
+
+    if len(_SUBTREE_CACHE) > 16:
+        _SUBTREE_CACHE.clear()
+
+    subtree = tuple(iter_subtree(root))
+    _SUBTREE_CACHE[key] = subtree
+    return subtree
+
+
+def iter_item_sockets(
+    root: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> list[bpy.types.Object]:
     """Returns all mod_* socket descendants under root in deterministic pre-order."""
-    return [obj for obj in iter_subtree(root) if obj != root and is_mod_socket(obj)]
+    return [obj for obj in iter_subtree(root, children_map=children_map) if obj != root and is_mod_socket(obj)]
+
+
+def get_cached_empty_sockets(root: bpy.types.Object) -> tuple[bpy.types.Object, ...]:
+    """Cached Panel.draw()-safe tuple of EMPTY mod_* sockets under root."""
+    key = get_cache_stamp(root.as_pointer())
+    cached = _EMPTY_SOCKETS_CACHE.get(key)
+    if cached is not None:
+        if are_valid_ids(cached):
+            return cached
+        invalidate_ui_cache()
+        key = get_cache_stamp(root.as_pointer())
+
+    if len(_EMPTY_SOCKETS_CACHE) > 16:
+        _EMPTY_SOCKETS_CACHE.clear()
+
+    empties = tuple(
+        obj for obj in get_cached_subtree(root)
+        if obj != root and obj.type == "EMPTY" and is_mod_socket(obj)
+    )
+    _EMPTY_SOCKETS_CACHE[key] = empties
+    return empties
 
 
 def compute_live_slot_path(socket_obj: bpy.types.Object, root: bpy.types.Object) -> str:
@@ -279,27 +470,41 @@ def compute_live_slot_path(socket_obj: bpy.types.Object, root: bpy.types.Object)
     return "root/" + "/".join(segments)
 
 
-def is_socket_occupied_live(socket_obj: bpy.types.Object) -> bool:
+def is_socket_occupied_live(
+    socket_obj: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> bool:
     """Live hierarchy occupancy check (ignores stale import-time extras['occupied'])."""
     if socket_obj.type == "MESH":
         return True
 
-    for child in socket_obj.children:
-        if not is_mod_socket(child):
+    cmap = children_map if children_map is not None else build_children_map()
+    for desc in iter_subtree(socket_obj, children_map=cmap):
+        if desc == socket_obj:
+            continue
+        if desc.parent == socket_obj and not is_mod_socket(desc):
             return True
-
-    for desc in iter_subtree(socket_obj):
-        if desc != socket_obj and desc.type == "MESH":
+        if desc.type == "MESH":
             return True
 
     return False
 
 
-def get_socket_direct_occupants(socket_obj: bpy.types.Object) -> list[bpy.types.Object]:
+def get_socket_direct_occupants(
+    socket_obj: bpy.types.Object,
+    *,
+    children_map: Mapping[int, list[bpy.types.Object]] | None = None,
+) -> list[bpy.types.Object]:
     """Returns direct non-socket children mounted inside socket_obj."""
+    raw_children = (
+        children_map.get(socket_obj.as_pointer(), ())
+        if children_map is not None
+        else socket_obj.children
+    )
     return [
         child
-        for child in sorted(socket_obj.children, key=lambda o: o.name)
+        for child in sorted(raw_children, key=lambda o: o.name)
         if not is_mod_socket(child)
     ]
 
