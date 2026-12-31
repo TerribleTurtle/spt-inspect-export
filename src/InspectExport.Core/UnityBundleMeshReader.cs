@@ -14,7 +14,7 @@ public sealed record ParsedBundleMesh(
     DecodedMeshData Geometry);
 
 /// <summary>
-/// Pure-.NET reader for UnityFS v7/v8 AssetBundles (uncompressed or LZ4/LZ4HC) containing
+/// Pure-.NET reader for UnityFS v7/v8 AssetBundles (uncompressed, LZMA, or LZ4/LZ4HC) containing
 /// Unity 6000.x SerializedFiles (format versions 22 and 23 with mhtt TypeTrees).
 /// Extracts Mesh geometry from inline m_VertexData or sibling .resS streaming nodes.
 /// </summary>
@@ -22,7 +22,20 @@ public static class UnityBundleMeshReader
 {
     private const int MeshClassId = 43;
     private const uint CommonStringMask = 0x80000000u;
+    private const uint SerializedFileNodeFlag = 4u;
     private const int Align4Flag = 0x4000;
+    private const string InstanceMeshSuffix = " (Instance)";
+
+    private static readonly string[] NonItemFallbackSegments =
+    [
+        "maps/",
+        "locations/",
+        "location_objects/",
+        "scenes/",
+        "audio/",
+        "ui/",
+        "hideout/",
+    ];
 
     // Common string table offsets (Unity 6000.5) used by Mesh TypeTrees.
     // Note: some Unity 6000.5 builds shift common string offsets by 1; we match by field name or known offsets.
@@ -38,13 +51,17 @@ public static class UnityBundleMeshReader
         [796] = "size",
     };
 
-    public static IReadOnlyList<ParsedBundleMesh> ReadMeshesFromFile(string bundlePath)
+    public static IReadOnlyList<ParsedBundleMesh> ReadMeshesFromFile(
+        string bundlePath,
+        Action<string>? onWarning = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(bundlePath);
-        return ReadMeshes(File.ReadAllBytes(bundlePath));
+        return ReadMeshes(File.ReadAllBytes(bundlePath), onWarning);
     }
 
-    public static IReadOnlyList<ParsedBundleMesh> ReadMeshes(ReadOnlySpan<byte> bundleBytes)
+    public static IReadOnlyList<ParsedBundleMesh> ReadMeshes(
+        ReadOnlySpan<byte> bundleBytes,
+        Action<string>? onWarning = null)
     {
         (List<BundleNode> nodes, byte[] stream) = ReadUnityFs(bundleBytes);
 
@@ -55,14 +72,16 @@ public static class UnityBundleMeshReader
         {
             if (node.Offset < 0 || node.Size < 0 || node.Offset + node.Size > stream.Length)
             {
-                throw new InvalidDataException($"UnityFS node '{node.Name}' range [{node.Offset}, +{node.Size}] exceeds stream length {stream.Length}.");
+                onWarning?.Invoke(
+                    $"[UnityBundleMeshReader] Skipping UnityFS node '{node.Name}': range [{node.Offset}, +{node.Size}] exceeds stream length {stream.Length}.");
+                continue;
             }
 
             if (node.Name.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
             {
                 resSMap[node.Name] = new ReadOnlyMemory<byte>(stream, (int)node.Offset, (int)node.Size);
             }
-            else if (!node.Name.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
+            else if ((node.Flags & SerializedFileNodeFlag) != 0)
             {
                 serializedNodes.Add(node);
             }
@@ -71,11 +90,126 @@ public static class UnityBundleMeshReader
         var meshes = new List<ParsedBundleMesh>();
         foreach (BundleNode sfNode in serializedNodes)
         {
-            var sfSpan = new ReadOnlySpan<byte>(stream, (int)sfNode.Offset, (int)sfNode.Size);
-            ParseSerializedFileMeshes(sfSpan, resSMap, meshes);
+            try
+            {
+                var sfSpan = new ReadOnlySpan<byte>(stream, (int)sfNode.Offset, (int)sfNode.Size);
+                ParseSerializedFileMeshes(sfSpan, sfNode.Name, resSMap, meshes, onWarning);
+            }
+            catch (Exception ex)
+            {
+                onWarning?.Invoke(
+                    $"[UnityBundleMeshReader] Skipping SerializedFile '{sfNode.Name}': {ex.GetType().Name}: {ex.Message}");
+            }
         }
 
         return meshes;
+    }
+
+    /// <summary>
+    /// Normalizes a raw bundle path from EasyBundle (including decoding file:// / file:/// URIs)
+    /// into a filesystem path suitable for File.Exists checks.
+    /// </summary>
+    public static string? NormalizeBundlePath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return null;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+            Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri) &&
+            uri.IsFile)
+        {
+            return uri.LocalPath;
+        }
+
+        return trimmed;
+    }
+
+    /// <summary>
+    /// Returns true when a bundle key belongs to non-item bulk categories (maps, locations,
+    /// scenes, audio, UI, hideout) that should be excluded from fallback bundle scans.
+    /// Apply strictly to fallback candidates — never to primary item candidates.
+    /// </summary>
+    public static bool IsNonItemFallbackBundle(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        string normalized = key.Replace('\\', '/').TrimStart('/');
+        for (int i = 0; i < NonItemFallbackSegments.Length; i++)
+        {
+            string seg = NonItemFallbackSegments[i];
+            if (normalized.StartsWith(seg, StringComparison.OrdinalIgnoreCase) ||
+                normalized.Contains("/" + seg, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Strips Unity's runtime " (Instance)" suffix(es) from Mesh names for bundle matching.
+    /// </summary>
+    public static string NormalizeMeshName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return name;
+        }
+
+        ReadOnlySpan<char> span = name.AsSpan();
+        while (span.EndsWith(InstanceMeshSuffix, StringComparison.Ordinal))
+        {
+            span = span[..^InstanceMeshSuffix.Length];
+        }
+
+        return span.Length == name.Length ? name : span.ToString();
+    }
+
+    /// <summary>
+    /// Finds the best matching parsed bundle mesh for a runtime Mesh query, normalizing trailing
+    /// " (Instance)" suffixes and distinguishing exact (subMesh + firstIndexCount) vs weak matches.
+    /// </summary>
+    public static ParsedBundleMesh? FindBestMeshMatch(
+        IReadOnlyList<ParsedBundleMesh> pool,
+        string name,
+        int vertexCount,
+        int subMeshCount,
+        int firstIndexCount,
+        out bool isExactMatch)
+    {
+        string normalizedQuery = NormalizeMeshName(name);
+        ParsedBundleMesh? nameAndVertsFallback = null;
+        foreach (ParsedBundleMesh candidate in pool)
+        {
+            if (candidate.VertexCount != vertexCount)
+            {
+                continue;
+            }
+
+            if (!string.Equals(candidate.Name, name, StringComparison.Ordinal) &&
+                !string.Equals(NormalizeMeshName(candidate.Name), normalizedQuery, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (candidate.SubMeshCount == subMeshCount && candidate.FirstSubMeshIndexCount == firstIndexCount)
+            {
+                isExactMatch = true;
+                return candidate;
+            }
+
+            nameAndVertsFallback ??= candidate;
+        }
+
+        isExactMatch = false;
+        return nameAndVertsFallback;
     }
 
     /// <summary>
@@ -89,6 +223,12 @@ public static class UnityBundleMeshReader
         }
 
         var dst = new byte[uncompressedSize];
+        DecompressLz4Block(src, dst);
+        return dst;
+    }
+
+    private static void DecompressLz4Block(ReadOnlySpan<byte> src, Span<byte> dst)
+    {
         int si = 0;
         int di = 0;
 
@@ -114,7 +254,7 @@ public static class UnityBundleMeshReader
                 throw new InvalidDataException("LZ4 literal extends past buffer boundary.");
             }
 
-            src.Slice(si, literalLen).CopyTo(dst.AsSpan(di, literalLen));
+            src.Slice(si, literalLen).CopyTo(dst.Slice(di, literalLen));
             si += literalLen;
             di += literalLen;
 
@@ -161,12 +301,10 @@ public static class UnityBundleMeshReader
             }
         }
 
-        if (di != uncompressedSize)
+        if (di != dst.Length)
         {
-            throw new InvalidDataException($"LZ4 decompressed {di} bytes, expected {uncompressedSize}.");
+            throw new InvalidDataException($"LZ4 decompressed {di} bytes, expected {dst.Length}.");
         }
-
-        return dst;
     }
 
     private static (List<BundleNode> Nodes, byte[] Stream) ReadUnityFs(ReadOnlySpan<byte> data)
@@ -203,7 +341,8 @@ public static class UnityBundleMeshReader
             pos += (int)compressedInfoSize;
         }
 
-        byte[] infoBytes = DecompressUnityBlock(compressedInfo, (int)uncompressedInfoSize, infoCompression);
+        byte[] infoBytes = new byte[uncompressedInfoSize];
+        DecompressUnityBlock(compressedInfo, infoBytes, infoCompression);
 
         int ip = 16; // skip 16-byte uncompressed data hash
         ReadOnlySpan<byte> infoSpan = infoBytes;
@@ -225,9 +364,9 @@ public static class UnityBundleMeshReader
         {
             long nOffset = (long)ReadUInt64BE(infoSpan, ref ip);
             long nSize = (long)ReadUInt64BE(infoSpan, ref ip);
-            _ = ReadUInt32BE(infoSpan, ref ip); // flags
+            uint nFlags = ReadUInt32BE(infoSpan, ref ip);
             string nName = ReadNullTerminatedAscii(infoSpan, ref ip);
-            nodes.Add(new BundleNode(nOffset, nSize, nName));
+            nodes.Add(new BundleNode(nOffset, nSize, nFlags, nName));
         }
 
         if ((flags & 0x200u) != 0)
@@ -242,48 +381,62 @@ public static class UnityBundleMeshReader
             ReadOnlySpan<byte> chunk = data.Slice(pos, (int)cSize);
             pos += (int)cSize;
             uint bComp = (uint)(bFlags & 0x3F);
-            if (bComp == 0)
-            {
-                chunk.CopyTo(stream.AsSpan(dstPos, (int)uSize));
-            }
-            else
-            {
-                byte[] dec = DecompressUnityBlock(chunk, (int)uSize, bComp);
-                dec.CopyTo(stream.AsSpan(dstPos, (int)uSize));
-            }
+            DecompressUnityBlock(chunk, stream.AsSpan(dstPos, (int)uSize), bComp);
             dstPos += (int)uSize;
         }
 
         return (nodes, stream);
     }
 
-    private static byte[] DecompressUnityBlock(ReadOnlySpan<byte> src, int uncompressedSize, uint compressionType) => compressionType switch
+    private static void DecompressUnityBlock(ReadOnlySpan<byte> src, Span<byte> dst, uint compressionType)
     {
-        0 => src.ToArray(),
-        2 or 3 => DecompressLz4Block(src, uncompressedSize),
-        _ => throw new NotSupportedException($"Unsupported UnityFS compression type {compressionType}."),
-    };
+        switch (compressionType)
+        {
+            case 0:
+                if (src.Length != dst.Length)
+                {
+                    throw new InvalidDataException($"Uncompressed UnityFS block size mismatch: src={src.Length}, expected={dst.Length}.");
+                }
+                src.CopyTo(dst);
+                break;
+            case 1:
+                LzmaDecoder.Decompress(src, dst);
+                break;
+            case 2:
+            case 3:
+                DecompressLz4Block(src, dst);
+                break;
+            default:
+                throw new NotSupportedException($"Unsupported UnityFS compression type {compressionType}.");
+        }
+    }
 
     private static void ParseSerializedFileMeshes(
         ReadOnlySpan<byte> sf,
+        string sfName,
         Dictionary<string, ReadOnlyMemory<byte>> resSMap,
-        List<ParsedBundleMesh> results)
+        List<ParsedBundleMesh> results,
+        Action<string>? onWarning)
     {
         if (sf.Length < 48)
         {
+            onWarning?.Invoke($"[UnityBundleMeshReader] Skipping SerializedFile '{sfName}': header too short ({sf.Length} bytes).");
             return;
         }
 
         uint sfVersion = BinaryPrimitives.ReadUInt32BigEndian(sf.Slice(8, 4));
         if (sfVersion < 22)
         {
+            onWarning?.Invoke(
+                $"[UnityBundleMeshReader] Skipping SerializedFile '{sfName}': unsupported SerializedFile version {sfVersion} (requires >= 22; legacy Unity 2019.4/pre-Unity-6 bundles are not supported).");
             return;
         }
 
         bool bigEndian = sf[16] != 0;
         if (bigEndian)
         {
-            throw new NotSupportedException("Big-endian SerializedFile is not supported.");
+            onWarning?.Invoke($"[UnityBundleMeshReader] Skipping SerializedFile '{sfName}': big-endian SerializedFile is not supported.");
+            return;
         }
 
         long dataOffset = (long)BinaryPrimitives.ReadUInt64BigEndian(sf.Slice(32, 8));
@@ -293,6 +446,8 @@ public static class UnityBundleMeshReader
         bool enableTypeTree = sf[sp++] != 0;
         if (!enableTypeTree)
         {
+            onWarning?.Invoke(
+                $"[UnityBundleMeshReader] Skipping SerializedFile '{sfName}': TypeTree is stripped (enableTypeTree=false).");
             return;
         }
 
@@ -346,7 +501,7 @@ public static class UnityBundleMeshReader
         for (int oi = 0; oi < objectCount; oi++)
         {
             sp = Align(sp, 4);
-            _ = ReadInt64LE(sf, ref sp); // pathId
+            long pathId = ReadInt64LE(sf, ref sp);
             long byteStart = (long)ReadUInt64LE(sf, ref sp);
             uint byteSize = ReadUInt32LE(sf, ref sp);
             int typeIndex = ReadInt32LE(sf, ref sp);
@@ -365,14 +520,24 @@ public static class UnityBundleMeshReader
             long objStart = dataOffset + byteStart;
             if (objStart < 0 || objStart + byteSize > sf.Length)
             {
+                onWarning?.Invoke(
+                    $"[UnityBundleMeshReader] Skipping mesh (pathId={pathId}) in '{sfName}': byte range [{objStart}, +{byteSize}] exceeds SerializedFile length {sf.Length}.");
                 continue;
             }
 
-            ReadOnlySpan<byte> objSpan = sf.Slice((int)objStart, (int)byteSize);
-            ParsedBundleMesh? parsed = ParseMeshObject(objSpan, tree, resSMap);
-            if (parsed is not null)
+            try
             {
-                results.Add(parsed);
+                ReadOnlySpan<byte> objSpan = sf.Slice((int)objStart, (int)byteSize);
+                ParsedBundleMesh? parsed = ParseMeshObject(objSpan, tree, resSMap, sfName, onWarning);
+                if (parsed is not null)
+                {
+                    results.Add(parsed);
+                }
+            }
+            catch (Exception ex)
+            {
+                onWarning?.Invoke(
+                    $"[UnityBundleMeshReader] Skipping malformed mesh (pathId={pathId}) in '{sfName}': {ex.GetType().Name}: {ex.Message}");
             }
         }
     }
@@ -449,13 +614,22 @@ public static class UnityBundleMeshReader
     private static ParsedBundleMesh? ParseMeshObject(
         ReadOnlySpan<byte> obj,
         TypeTreeNode root,
-        Dictionary<string, ReadOnlyMemory<byte>> resSMap)
+        Dictionary<string, ReadOnlyMemory<byte>> resSMap,
+        string sfName,
+        Action<string>? onWarning)
     {
         var acc = new MeshAccumulator();
         int pos = 0;
         ReadNode(obj, ref pos, root, acc, parentKey: null);
 
-        if (acc.VertexCount <= 0 || acc.MeshCompression != 0)
+        if (acc.MeshCompression != 0)
+        {
+            onWarning?.Invoke(
+                $"[UnityBundleMeshReader] Skipping mesh '{acc.Name}' in '{sfName}': Unity m_MeshCompression={acc.MeshCompression} is not supported.");
+            return null;
+        }
+
+        if (acc.VertexCount <= 0)
         {
             return null;
         }
@@ -466,6 +640,8 @@ public static class UnityBundleMeshReader
             string resFileName = ExtractResourceFileName(acc.StreamPath);
             if (!resSMap.TryGetValue(resFileName, out ReadOnlyMemory<byte> resMem))
             {
+                onWarning?.Invoke(
+                    $"[UnityBundleMeshReader] Skipping mesh '{acc.Name}' in '{sfName}': missing streaming resource node '{resFileName}'.");
                 return null;
             }
 
@@ -483,6 +659,8 @@ public static class UnityBundleMeshReader
         }
         else
         {
+            onWarning?.Invoke(
+                $"[UnityBundleMeshReader] Skipping mesh '{acc.Name}' in '{sfName}': vertex buffer is empty (verts={acc.VertexCount}).");
             return null;
         }
 
@@ -894,7 +1072,7 @@ public static class UnityBundleMeshReader
         return v;
     }
 
-    private readonly record struct BundleNode(long Offset, long Size, string Name);
+    private readonly record struct BundleNode(long Offset, long Size, uint Flags, string Name);
 
     private sealed class TypeTreeNode(byte level, byte flags, string name, int byteSize, uint metaFlags)
     {

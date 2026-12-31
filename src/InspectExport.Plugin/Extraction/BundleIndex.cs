@@ -3,11 +3,17 @@ using Diz.Resources;
 using EFT.InventoryLogic;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using InspectExport.Core;
+using SPTushonka.Custom.Models;
+using SPTushonka.Custom.Utils;
 using UnityEngine;
 
 namespace InspectExport.Plugin.Extraction;
 
-internal readonly record struct BundleCandidate(string? RawPath, string Key);
+internal readonly record struct BundleCandidate(
+    string? RawPath,
+    string Key,
+    string? RedirectedCachePath = null,
+    string? RedirectedModPath = null);
 
 /// <summary>
 /// Pure-C# snapshot of candidate .bundle paths captured from EasyAssets on the Unity main thread.
@@ -36,8 +42,11 @@ internal sealed class BundleIndex
     public BundleLookupSnapshot CaptureLookupSnapshot(Item? rootItem)
     {
         string streamingRoot = Path.Combine(Application.streamingAssetsPath, "Windows");
+        string gameRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+        string sptRuntimeRoot = Path.Combine(gameRoot, "SPT_Runtime");
         EasyAssets? easyAssets = TryGetEasyAssets();
         Dictionary<string, EasyBundle> byKey = BuildKeyMap(easyAssets);
+        Dictionary<string, BundleItem> modBundlesByKey = BuildSptModBundleMap();
 
         var primaryCandidates = new List<BundleCandidate>();
         var seenCandidates = new HashSet<(string RawPath, string Key)>(BundleCandidateKeyComparer.Instance);
@@ -51,19 +60,20 @@ internal sealed class BundleIndex
             while (bundleKeys.Count > 0)
             {
                 string key = bundleKeys.Dequeue();
+                (string? cachePath, string? modPath) = ResolveSptModCandidatePaths(key, modBundlesByKey, sptRuntimeRoot, bundleKeys, visitedKeys);
                 if (byKey.TryGetValue(key, out EasyBundle? bundle))
                 {
-                    AddCandidate(bundle._path, key, primaryCandidates, seenCandidates);
+                    AddCandidate(bundle._path, key, cachePath, modPath, primaryCandidates, seenCandidates, isFallback: false);
                     EnqueueDependencies(bundle, bundleKeys, visitedKeys);
                 }
                 else
                 {
-                    AddCandidate(null, key, primaryCandidates, seenCandidates);
+                    AddCandidate(null, key, cachePath, modPath, primaryCandidates, seenCandidates, isFallback: false);
                 }
             }
         }
 
-        // Fallback pool: any other currently-loaded non-texture EasyBundle (covers shared weapon/mod dependencies).
+        // Fallback pool: any other currently-loaded non-texture, item-relevant EasyBundle (covers shared weapon/mod dependencies).
         var fallbackCandidates = new List<BundleCandidate>();
         if (easyAssets?._bundles is not null)
         {
@@ -76,7 +86,8 @@ internal sealed class BundleIndex
                 }
 
                 string key = b._Key_k__BackingField ?? string.Empty;
-                AddCandidate(b._path, key, fallbackCandidates, seenCandidates);
+                (string? cachePath, string? modPath) = ResolveSptModCandidatePaths(key, modBundlesByKey, sptRuntimeRoot, null, null);
+                AddCandidate(b._path, key, cachePath, modPath, fallbackCandidates, seenCandidates, isFallback: true);
             }
         }
 
@@ -95,10 +106,18 @@ internal sealed class BundleIndex
         for (int i = 0; i < snapshot.PrimaryCandidates.Count; i++)
         {
             BundleCandidate c = snapshot.PrimaryCandidates[i];
-            string? resolved = ResolveBundleDiskPath(c.RawPath, c.Key, snapshot.StreamingRoot);
-            if (resolved is not null && seenPaths.Add(resolved))
+            string? resolved = ResolveBundleDiskPath(c, snapshot.StreamingRoot);
+            if (resolved is not null)
             {
-                primaryPaths.Add(resolved);
+                if (seenPaths.Add(resolved))
+                {
+                    primaryPaths.Add(resolved);
+                }
+            }
+            else
+            {
+                onWarning?.Invoke(
+                    $"[BundleIndex] Primary bundle '{c.Key}' (rawPath='{c.RawPath ?? "<null>"}') could not be resolved on disk.");
             }
         }
 
@@ -106,7 +125,12 @@ internal sealed class BundleIndex
         for (int i = 0; i < snapshot.FallbackCandidates.Count; i++)
         {
             BundleCandidate c = snapshot.FallbackCandidates[i];
-            string? resolved = ResolveBundleDiskPath(c.RawPath, c.Key, snapshot.StreamingRoot);
+            if (UnityBundleMeshReader.IsNonItemFallbackBundle(c.Key))
+            {
+                continue;
+            }
+
+            string? resolved = ResolveBundleDiskPath(c, snapshot.StreamingRoot);
             if (resolved is not null && seenPaths.Add(resolved))
             {
                 fallbackPaths.Add(resolved);
@@ -133,6 +157,7 @@ internal sealed class BundleIndex
             return [];
         }
 
+        CachedBundleEntry? cachedEntry = null;
         lock (_cacheLock)
         {
             if (_parsedBundleCache.TryGetValue(diskPath, out CachedBundleEntry? cached) && cached.LastWriteUtcTicks == writeTicks)
@@ -142,14 +167,24 @@ internal sealed class BundleIndex
                     _cacheOrder.Remove(cached.OrderNode);
                     _cacheOrder.AddLast(cached.OrderNode);
                 }
-                return cached.Meshes;
+                cachedEntry = cached;
             }
+        }
+
+        if (cachedEntry is not null)
+        {
+            ReplayWarnings(cachedEntry.Warnings, onWarning);
+            return cachedEntry.Meshes;
         }
 
         try
         {
-            IReadOnlyList<ParsedBundleMesh> meshes = UnityBundleMeshReader.ReadMeshesFromFile(diskPath);
-            StoreInCache(diskPath, writeTicks, meshes);
+            var bundleWarnings = new List<string>();
+            IReadOnlyList<ParsedBundleMesh> meshes = UnityBundleMeshReader.ReadMeshesFromFile(
+                diskPath,
+                msg => bundleWarnings.Add(msg));
+            ReplayWarnings(bundleWarnings, onWarning);
+            StoreInCache(diskPath, writeTicks, meshes, bundleWarnings);
             return meshes;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -160,12 +195,28 @@ internal sealed class BundleIndex
         catch (Exception ex)
         {
             onWarning?.Invoke($"[BundleIndex] Failed to parse bundle '{diskPath}': {ex.GetType().Name}: {ex.Message}");
-            StoreInCache(diskPath, writeTicks, []);
             return [];
         }
     }
 
-    private void StoreInCache(string diskPath, long writeTicks, IReadOnlyList<ParsedBundleMesh> meshes)
+    private static void ReplayWarnings(IReadOnlyList<string> warnings, Action<string>? onWarning)
+    {
+        if (onWarning is null || warnings.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < warnings.Count; i++)
+        {
+            onWarning(warnings[i]);
+        }
+    }
+
+    private void StoreInCache(
+        string diskPath,
+        long writeTicks,
+        IReadOnlyList<ParsedBundleMesh> meshes,
+        IReadOnlyList<string> warnings)
     {
         lock (_cacheLock)
         {
@@ -183,8 +234,59 @@ internal sealed class BundleIndex
             }
 
             LinkedListNode<string> node = _cacheOrder.AddLast(diskPath);
-            _parsedBundleCache[diskPath] = new CachedBundleEntry(writeTicks, meshes, node);
+            _parsedBundleCache[diskPath] = new CachedBundleEntry(writeTicks, meshes, warnings, node);
         }
+    }
+
+    private static Dictionary<string, BundleItem> BuildSptModBundleMap()
+    {
+        var map = new Dictionary<string, BundleItem>(StringComparer.OrdinalIgnoreCase);
+        if (BundleManager.Bundles is null || BundleManager.Bundles.IsEmpty)
+        {
+            return map;
+        }
+
+        foreach (KeyValuePair<string, BundleItem> kvp in BundleManager.Bundles)
+        {
+            if (!string.IsNullOrWhiteSpace(kvp.Key))
+            {
+                map[kvp.Key] = kvp.Value;
+            }
+        }
+
+        return map;
+    }
+
+    private static (string? CachePath, string? ModPath) ResolveSptModCandidatePaths(
+        string key,
+        Dictionary<string, BundleItem> modBundlesByKey,
+        string sptRuntimeRoot,
+        Queue<string>? dependencyQueue,
+        HashSet<string>? visitedKeys)
+    {
+        if (string.IsNullOrWhiteSpace(key) || !modBundlesByKey.TryGetValue(key, out BundleItem modBundle))
+        {
+            return (null, null);
+        }
+
+        if (dependencyQueue is not null && visitedKeys is not null && modBundle.Dependencies is not null)
+        {
+            for (int i = 0; i < modBundle.Dependencies.Length; i++)
+            {
+                string? depKey = modBundle.Dependencies[i];
+                if (!string.IsNullOrWhiteSpace(depKey) && visitedKeys.Add(depKey))
+                {
+                    dependencyQueue.Enqueue(depKey);
+                }
+            }
+        }
+
+        string fileName = (modBundle.FileName ?? key).Replace('/', Path.DirectorySeparatorChar);
+        string cachePath = Path.Combine(sptRuntimeRoot, "user", "cache", "bundles", modBundle.Crc.ToString("X8"), fileName);
+        string? modPath = string.IsNullOrWhiteSpace(modBundle.ModPath)
+            ? null
+            : Path.Combine(sptRuntimeRoot, modBundle.ModPath.Replace('/', Path.DirectorySeparatorChar), "bundles", fileName);
+        return (cachePath, modPath);
     }
 
     private static EasyAssets? TryGetEasyAssets()
@@ -336,10 +438,18 @@ internal sealed class BundleIndex
     private static void AddCandidate(
         string? rawPath,
         string key,
+        string? redirectedCachePath,
+        string? redirectedModPath,
         List<BundleCandidate> destination,
-        HashSet<(string RawPath, string Key)> seenCandidates)
+        HashSet<(string RawPath, string Key)> seenCandidates,
+        bool isFallback)
     {
         if (IsLikelyTextureOnlyBundle(key))
+        {
+            return;
+        }
+
+        if (isFallback && UnityBundleMeshReader.IsNonItemFallbackBundle(key))
         {
             return;
         }
@@ -352,7 +462,7 @@ internal sealed class BundleIndex
 
         if (seenCandidates.Add((normalizedRaw, key)))
         {
-            destination.Add(new BundleCandidate(rawPath, key));
+            destination.Add(new BundleCandidate(rawPath, key, redirectedCachePath, redirectedModPath));
         }
     }
 
@@ -370,28 +480,39 @@ internal sealed class BundleIndex
                 StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Key));
     }
 
-    private static string? ResolveBundleDiskPath(string? rawPath, string key, string streamingRoot)
+    private static string? ResolveBundleDiskPath(BundleCandidate candidate, string streamingRoot)
     {
-        if (!string.IsNullOrWhiteSpace(rawPath) && File.Exists(rawPath))
+        string? normalizedRaw = UnityBundleMeshReader.NormalizeBundlePath(candidate.RawPath);
+        if (!string.IsNullOrWhiteSpace(normalizedRaw) && File.Exists(normalizedRaw))
         {
-            return rawPath;
+            return normalizedRaw;
         }
 
-        if (!string.IsNullOrWhiteSpace(rawPath))
+        if (!string.IsNullOrWhiteSpace(candidate.RedirectedCachePath) && File.Exists(candidate.RedirectedCachePath))
         {
-            string candidate = Path.Combine(streamingRoot, rawPath.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(candidate))
+            return candidate.RedirectedCachePath;
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate.RedirectedModPath) && File.Exists(candidate.RedirectedModPath))
+        {
+            return candidate.RedirectedModPath;
+        }
+
+        if (!string.IsNullOrWhiteSpace(normalizedRaw))
+        {
+            string relCandidate = Path.Combine(streamingRoot, normalizedRaw.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(relCandidate))
             {
-                return candidate;
+                return relCandidate;
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(key))
+        if (!string.IsNullOrWhiteSpace(candidate.Key))
         {
-            string candidate = Path.Combine(streamingRoot, key.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(candidate))
+            string keyCandidate = Path.Combine(streamingRoot, candidate.Key.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(keyCandidate))
             {
-                return candidate;
+                return keyCandidate;
             }
         }
 
@@ -407,6 +528,7 @@ internal sealed class BundleIndex
     private sealed record CachedBundleEntry(
         long LastWriteUtcTicks,
         IReadOnlyList<ParsedBundleMesh> Meshes,
+        IReadOnlyList<string> Warnings,
         LinkedListNode<string> OrderNode);
 }
 
@@ -430,28 +552,36 @@ internal sealed class ItemBundleLookup(
     public DecodedMeshData? TryFindMesh(DeferredBundleMeshQuery query, int maxDegreeOfParallelism = 1)
     {
         EnsurePrimaryLoaded(maxDegreeOfParallelism);
-        ParsedBundleMesh? match = FindBestMatch(
+        ParsedBundleMesh? weakPrimary = null;
+        ParsedBundleMesh? match = UnityBundleMeshReader.FindBestMeshMatch(
             _loadedPrimary,
             query.MeshName,
             query.VertexCount,
             query.SubMeshCount,
-            query.FirstSubMeshIndexCount);
+            query.FirstSubMeshIndexCount,
+            out bool isExact);
         if (match is not null)
         {
-            return match.Geometry;
+            if (isExact)
+            {
+                return match.Geometry;
+            }
+
+            weakPrimary = match;
         }
 
         ParsedBundleMesh? weakFallback = null;
 
-        match = FindBestMatch(
+        match = UnityBundleMeshReader.FindBestMeshMatch(
             _loadedFallback,
             query.MeshName,
             query.VertexCount,
             query.SubMeshCount,
-            query.FirstSubMeshIndexCount);
+            query.FirstSubMeshIndexCount,
+            out isExact);
         if (match is not null)
         {
-            if (IsExactMatch(match, query.SubMeshCount, query.FirstSubMeshIndexCount))
+            if (isExact)
             {
                 return match.Geometry;
             }
@@ -464,15 +594,16 @@ internal sealed class ItemBundleLookup(
             IReadOnlyList<ParsedBundleMesh> bundleMeshes = _index.GetOrParseBundle(_fallbackPaths[_nextFallbackIndex++], _onWarning);
             _loadedFallback.AddRange(bundleMeshes);
 
-            match = FindBestMatch(
+            match = UnityBundleMeshReader.FindBestMeshMatch(
                 bundleMeshes,
                 query.MeshName,
                 query.VertexCount,
                 query.SubMeshCount,
-                query.FirstSubMeshIndexCount);
+                query.FirstSubMeshIndexCount,
+                out isExact);
             if (match is not null)
             {
-                if (IsExactMatch(match, query.SubMeshCount, query.FirstSubMeshIndexCount))
+                if (isExact)
                 {
                     return match.Geometry;
                 }
@@ -481,18 +612,16 @@ internal sealed class ItemBundleLookup(
             }
         }
 
-        if (weakFallback is null)
+        ParsedBundleMesh? bestWeak = weakPrimary ?? weakFallback;
+        if (bestWeak is null)
         {
             _onWarning?.Invoke(
                 $"[MeshExtractor] Could not resolve non-readable mesh '{query.MeshName}' (verts={query.VertexCount}, subMeshes={query.SubMeshCount}) from loaded bundles.");
             return null;
         }
 
-        return weakFallback.Geometry;
+        return bestWeak.Geometry;
     }
-
-    private static bool IsExactMatch(ParsedBundleMesh candidate, int subMeshCount, int firstIndexCount)
-        => candidate.SubMeshCount == subMeshCount && candidate.FirstSubMeshIndexCount == firstIndexCount;
 
     private void EnsurePrimaryLoaded(int maxDegreeOfParallelism)
     {
@@ -527,36 +656,5 @@ internal sealed class ItemBundleLookup(
         {
             _loadedPrimary.AddRange(perBundle[i]);
         }
-    }
-
-    private static ParsedBundleMesh? FindBestMatch(
-        IReadOnlyList<ParsedBundleMesh> pool,
-        string name,
-        int vertexCount,
-        int subMeshCount,
-        int firstIndexCount)
-    {
-        ParsedBundleMesh? nameAndVertsFallback = null;
-        foreach (ParsedBundleMesh candidate in pool)
-        {
-            if (candidate.VertexCount != vertexCount)
-            {
-                continue;
-            }
-
-            if (!string.Equals(candidate.Name, name, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (candidate.SubMeshCount == subMeshCount && candidate.FirstSubMeshIndexCount == firstIndexCount)
-            {
-                return candidate;
-            }
-
-            nameAndVertsFallback ??= candidate;
-        }
-
-        return nameAndVertsFallback;
     }
 }
